@@ -8292,7 +8292,7 @@ def make_handler(svc: Service):
             cancel = threading.Event()
             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
             try:
-                ids, thinking, tools, max_new, asm, validator, req, force = self._responses_prepare(req, cancel)
+                ids, thinking, tools, max_new, asm, validator, req, force, session = self._responses_prepare(req, cancel)
             except ClientGone:
                 self._note(outcome="disconnected")
                 return
@@ -8311,7 +8311,7 @@ def make_handler(svc: Service):
             def events():
                 yield from asm.start()
                 done = None
-                for kind, x in svc.run(ids, thinking, tools, max_new, req, cancel, force):
+                for kind, x in svc.run(ids, thinking, tools, max_new, req, cancel, force, session=session):
                     if kind == "ping":
                         yield None
                     elif kind == "event":
@@ -8412,6 +8412,15 @@ def make_handler(svc: Service):
                 messages, validator = prepare_format(responses_api.text_format(req), messages, with_tools=bool(tools))
             except ValueError as e:
                 raise ResponsesError(str(e).replace("response_format", "text.format"), "text.format") from None
+            # strata_session (opt-in composite, as on the chat route): validated here, before anything is queued; the
+            # restore/save run inside the request's engine turn (Service.run) and a splice rewrites the prompt in
+            # prepare().  Checked on the messages as prepared above: a text.format directive adds a system turn, and a
+            # spliced base cannot take one (the base holds the system prompt).
+            try:
+                session = strata_session_of(req, messages, svc.slot_save_path,
+                                            bool(getattr(svc.engine, "batch", 0)))
+            except ValueError as e:
+                raise ResponsesError(str(e), "strata_session") from None
             noted = svc.__dict__.setdefault("hosted_tools_noted", set())   # said once per tool, not per request
             if set(skipped) - noted:
                 print(f"[strata] /v1/responses: left out the hosted tools {', '.join(sorted(set(skipped) - noted))} "
@@ -8438,13 +8447,13 @@ def make_handler(svc: Service):
             try:
                 try:
                     ids, thinking, max_new = svc.prepare(messages, shown, kw, int(req.get("max_output_tokens") or 0), force=force,
-                                                          req=req, cancel=cancel)
+                                                          req=req, cancel=cancel, session=session)
                 except ValueError:
                     if shown is tools:
                         raise
                     shown = tools                            # too long with the kept tools: the request as sent
                     ids, thinking, max_new = svc.prepare(messages, shown, kw, int(req.get("max_output_tokens") or 0), force=force,
-                                                          req=req, cancel=cancel)
+                                                          req=req, cancel=cancel, session=session)
             except ResponsesError:
                 raise
             except ValueError as e:                          # too long for the context, an image without vision
@@ -8465,7 +8474,7 @@ def make_handler(svc: Service):
             asm = responses_api.Assembler(req, svc.model_for(req), len(ids), names,
                                           "reasoning.encrypted_content" in include, validator is not None)
             # the request is also the sampling dict, as on the chat path (temperature, top_p, top_k, seed, ...)
-            return ids, thinking, tools, max_new, asm, validator, req, force
+            return ids, thinking, tools, max_new, asm, validator, req, force, session
 
         def _count_tokens(self, req):
             """Anthropic's token count, which Claude Code asks for its context figures: the prompt this server would

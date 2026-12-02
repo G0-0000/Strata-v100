@@ -1,6 +1,6 @@
-"""serve/test_session_composite.py - POST /v1/chat/completions' opt-in strata_session: restore -> generate -> save
-inside one engine turn, and splicing new turns onto the saved base's recorded token ids
-(mock engine: no GPU, no pack).
+"""serve/test_session_composite.py - the opt-in strata_session composite of POST /v1/chat/completions and
+/v1/responses: restore -> generate -> save inside one engine turn, and splicing new turns onto the saved base's
+recorded token ids (mock engine: no GPU, no pack).
 
     python -m unittest serve.test_session_composite -v
 """
@@ -726,6 +726,82 @@ class Composite(unittest.TestCase):
         self.assertEqual(s, 409, conflict)
         self.assertEqual(conflict["error"]["type"], "splice_stale")
         self.assertEqual(self.engine.commands, ["RESTORE"])
+
+    # T13: /v1/responses honours the same opt-in field (magic-context's direct-memory client sends one new user turn
+    # with restore + splice, not streamed), and reports it as the top-level `session` the chat route has
+    def test_t13_responses_splice_restores_the_base_and_reports_the_session(self):
+        base = self.base_ids("one", "one done")
+        self.write_sidecar("r13.sess", base)
+        self.sess("r13.sess")
+        self.engine.restore_tokens = self.engine_count(base)
+        self.engine.scripts = [self.tok.encode("Fine.\n</think>\n\nSpliced answer.",
+                                               parse_special=True) + self.tok.encode(IM_END, parse_special=True)]
+        self.engine.turns = 0
+        self.engine.script = self.engine.scripts[0]
+        # magic-context's direct-memory client sends its one new turn as an item array, not as a bare string
+        s, b = self.post("/v1/responses", {"model": "m", "store": False,
+                                           "input": [{"type": "message", "role": "user", "content": "next"}],
+                                           "strata_session": {"restore": "r13.sess", "splice": True}})
+        self.assertEqual(s, 200, b)
+        self.assertEqual(self.engine.commands, ["RESTORE", "GEN"])
+        self.assertEqual(self.engine.last_prompt[:len(base)], base)      # the new turn went onto the restored base
+        # the whole prompt, not only its prefix: the delta spliced onto the base is exactly the full render of the
+        # equivalent conversation (T1's invariant), so this request's prompt is the one it would have made unspliced
+        whole = [{"role": "user", "content": "one"}, {"role": "assistant", "content": "one done"},
+                 {"role": "user", "content": "next"}]
+        want = self.svc.encode_prompt([dict(m) for m in whole], None, {"enable_thinking": True}, store=False)
+        self.assertEqual(self.engine.last_prompt, want)
+        self.assertGreater(len(self.engine.last_prompt), len(base))      # the delta's own tokens followed the base
+        texts = [part["text"] for item in b["output"] if item["type"] == "message" for part in item["content"]]
+        self.assertEqual("".join(texts), "Spliced answer.")
+        session = b["session"]                                          # top-level, as on the chat route
+        self.assertEqual(session["restored"]["tokens"], self.engine_count(base))
+        splice = session["splice"]
+        self.assertEqual(splice["base_tokens"], len(base))
+        self.assertEqual(splice["resume"], self.engine_count(base))
+        self.assertTrue(splice["resume_ok"], session)
+
+    def test_t13_responses_splice_on_a_stale_base_is_409(self):
+        base = self.base_ids("one", "one done")
+        self.write_sidecar("r13stale.sess", base)
+        self.sess("r13stale.sess")
+        engine_base = self.engine_count(base)
+        self.engine.restore_tokens = engine_base                    # the engine still holds the base's own count
+        data = json.loads(self.sidecar("r13stale.sess").read_text(encoding="utf-8"))
+        data["engine_tokens"] += 1                                  # the sidecar's count moved: the base is stale
+        self.sidecar("r13stale.sess").write_text(json.dumps(data), encoding="utf-8")
+        s, b = self.post("/v1/responses", {"model": "m", "input": "next", "store": False,
+                                           "strata_session": {"restore": "r13stale.sess", "splice": True}})
+        self.assertEqual(s, 409, b)
+        self.assertEqual(b["error"]["type"], "splice_stale")
+        self.assertEqual(b["error"]["expected"], engine_base + 1)    # the sidecar's engine count
+        self.assertEqual(b["error"]["got"], engine_base)             # what the restore reported
+        self.assertEqual(self.engine.commands, ["RESTORE"])          # no GEN, no SAVE: nothing made, nothing saved
+
+    def test_t13_responses_save_only_writes_the_session_and_its_sidecar(self):
+        s, b = self.post("/v1/responses", {"model": "m", "input": "one", "store": False,
+                                           "strata_session": {"save": "r13save.sess"}})
+        self.assertEqual(s, 200, b)
+        self.assertEqual(self.engine.commands, ["GEN", "SAVE"])
+        self.assertTrue(Path(self.dir.name, "r13save.sess").is_file())
+        sidecar = json.loads(self.sidecar("r13save.sess").read_text())
+        self.assertEqual(sidecar["version"], 2)
+        self.assertEqual(b["session"]["saved"]["tokens"], sidecar["engine_tokens"])
+
+    def test_t13_responses_without_the_field_and_with_a_bad_one(self):
+        s, b = self.post("/v1/responses", {"model": "m", "input": "hi", "store": False})
+        self.assertEqual(s, 200, b)
+        self.assertNotIn("session", b)                                   # untouched: as before the field existed
+        self.assertEqual(self.engine.commands, ["GEN"])
+        for body, word in (({"model": "m", "input": "hi", "strata_session": {"restore": "../evil.sess"}},
+                            "plain file name"),
+                           ({"model": "m", "input": "hi", "stream": True,
+                             "strata_session": {"restore": "a.sess"}}, "stream")):
+            with self.subTest(word=word):
+                s, b = self.post("/v1/responses", body)
+                self.assertEqual(s, 400, (word, b))
+                self.assertIn(word, b["error"]["message"])
+                self.assertEqual(b["error"]["param"], "strata_session")
 
 
 if __name__ == "__main__":

@@ -688,17 +688,19 @@ public:
     // oldest-first eviction then pushed the parent conversation out after `slots` turns.  An entry without
     // checkpoints, or whose deepest checkpoint the outgoing chain does not hold (another conversation that only
     // shares the system prompt's root with it), is kept.  Returns how many were dropped.
-    // An entry whose LIVE tokens are a prefix of (or equal to) `ids` (same pictures, same steering, no pinned shared
-    // prefix) is superseded as well: the conversation only appends, so the longer snapshot serves every resume the older
-    // one could.  Without this the older snapshots of a long agent conversation (whose deepest checkpoint the new chain
+    // An entry whose LIVE tokens are a strict prefix of `ids` (same pictures, same steering, no pinned shared prefix)
+    // is superseded as well: the conversation only appends, so the longer snapshot serves every resume the older one
+    // could.  Without this the older snapshots of a long agent conversation (whose deepest checkpoint the new chain
     // does not hold) were evicted oldest-first and spilled to the SSD tier, one whole snapshot per turn, for nothing.
+    // An identical copy (fork deviation from upstream #342) is not a longer snapshot: it stays parked beside the
+    // older one, and exact() answers with the most recently parked.
     // With a cap, replacement needs the exact live state and must keep every retained checkpoint and pin instead; a
     // live extension is not a replacement there.
     // `dropped_tokens`, when given, receives the token count of each dropped entry.
     bool live_extended_by(const SavedConversation& e, const std::vector<int32_t>& ids,
                           const std::vector<ConversationImageKey>& images) const {
         const size_t n = e.live.ids.size();
-        if (n == 0 || n > ids.size() || e.pinned() || !std::equal(e.live.ids.begin(), e.live.ids.end(), ids.begin())) return false;
+        if (n == 0 || n >= ids.size() || e.pinned() || !std::equal(e.live.ids.begin(), e.live.ids.end(), ids.begin())) return false;
         size_t within = 0;
         for (const auto& m : images) if (m.start < (int64_t) n) ++within;
         if (within != e.live.imgs.size()) return false;

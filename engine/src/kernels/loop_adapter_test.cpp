@@ -164,9 +164,17 @@ void test_cache_and_spill_isolation() {
     CHECK(cache.put(make_saved(prompt, k2)));
     CHECK(cache.size() == 2);
 
-    const auto m1 = cache.best(extended64, {}, true, k1);
-    const auto m2 = cache.best(extended64, {}, true, k2);
-    const auto m0 = cache.best(extended64, {}, true, 0);
+    // `best` identifies a parked conversation by its loop key: the fifth argument in the loop build (an ordinary
+    // match, never a live-only one), absent without the adapter.
+#ifdef STRATA_WITH_LOOP
+    const auto m1 = cache.best(extended64, {}, true, false, k1);
+    const auto m2 = cache.best(extended64, {}, true, false, k2);
+    const auto m0 = cache.best(extended64, {}, true, false, 0);
+#else
+    const auto m1 = cache.best(extended64, {}, true);
+    const auto m2 = cache.best(extended64, {}, true);
+    const auto m0 = cache.best(extended64, {}, true);
+#endif
     CHECK(m1.tokens == (int64_t) prompt.size());
     CHECK(m2.tokens == (int64_t) prompt.size());
     CHECK(m1.serial != m2.serial);
@@ -175,8 +183,13 @@ void test_cache_and_spill_isolation() {
     // Dropping superseded entries for k1 must NOT drop k2.
     CHECK(cache.drop_superseded(extended, {}, {}, true, nullptr, k1) == 1);
     CHECK(cache.size() == 1);
-    CHECK(cache.best(extended64, {}, true, k1).tokens == 0);
-    CHECK(cache.best(extended64, {}, true, k2).tokens == (int64_t) prompt.size());
+#ifdef STRATA_WITH_LOOP
+    CHECK(cache.best(extended64, {}, true, false, k1).tokens == 0);
+    CHECK(cache.best(extended64, {}, true, false, k2).tokens == (int64_t) prompt.size());
+#else
+    CHECK(cache.best(extended64, {}, true).tokens == 0);
+    CHECK(cache.best(extended64, {}, true).tokens == (int64_t) prompt.size());
+#endif
 
     // Retained KV reuse must NOT cross loop_key boundaries.
     auto make_kvs = [&]() {
@@ -229,9 +242,15 @@ void test_cache_and_spill_isolation() {
         CHECK(spill.put(make_saved(prompt, k2), id, serr));
         CHECK(spill.size() == 2);
 
-        const auto b1 = spill.best(extended64, {}, true, k1);
-        const auto b2 = spill.best(extended64, {}, true, k2);
-        const auto b0 = spill.best(extended64, {}, true, 0);
+#ifdef STRATA_WITH_LOOP
+        const auto b1 = spill.best(extended64, {}, true, false, k1);
+        const auto b2 = spill.best(extended64, {}, true, false, k2);
+        const auto b0 = spill.best(extended64, {}, true, false, 0);
+#else
+        const auto b1 = spill.best(extended64, {}, true);
+        const auto b2 = spill.best(extended64, {}, true);
+        const auto b0 = spill.best(extended64, {}, true);
+#endif
         CHECK(b1.tokens == (int64_t) prompt.size());
         CHECK(b2.tokens == (int64_t) prompt.size());
         CHECK(b1.serial != b2.serial);
@@ -244,13 +263,24 @@ void test_cache_and_spill_isolation() {
         size_t adopted = 0;
         CHECK(spill.open(spill_dir, 16ull << 20, serr, nullptr, &id, &adopted));
         CHECK(adopted == 2);
-        CHECK(spill.best(extended64, {}, true, k1).tokens == (int64_t) prompt.size());
-        CHECK(spill.best(extended64, {}, true, k2).tokens == (int64_t) prompt.size());
-        CHECK(spill.best(extended64, {}, true, 0).tokens == 0);
+#ifdef STRATA_WITH_LOOP
+        CHECK(spill.best(extended64, {}, true, false, k1).tokens == (int64_t) prompt.size());
+        CHECK(spill.best(extended64, {}, true, false, k2).tokens == (int64_t) prompt.size());
+        CHECK(spill.best(extended64, {}, true, false, 0).tokens == 0);
+#else
+        CHECK(spill.best(extended64, {}, true).tokens == (int64_t) prompt.size());
+        CHECK(spill.best(extended64, {}, true).tokens == (int64_t) prompt.size());
+        CHECK(spill.best(extended64, {}, true).tokens == 0);
+#endif
         // Supersede k1 only; k2 must remain on SSD.
         CHECK(spill.drop_superseded(extended, {}, true, k1).size() == 1);
-        CHECK(spill.best(extended64, {}, true, k1).tokens == 0);
-        CHECK(spill.best(extended64, {}, true, k2).tokens == (int64_t) prompt.size());
+#ifdef STRATA_WITH_LOOP
+        CHECK(spill.best(extended64, {}, true, false, k1).tokens == 0);
+        CHECK(spill.best(extended64, {}, true, false, k2).tokens == (int64_t) prompt.size());
+#else
+        CHECK(spill.best(extended64, {}, true).tokens == 0);
+        CHECK(spill.best(extended64, {}, true).tokens == (int64_t) prompt.size());
+#endif
         spill.close();
     }
 

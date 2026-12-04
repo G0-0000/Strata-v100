@@ -17403,6 +17403,9 @@ int main(int argc, char** argv) {
             int pen_n = 0;                 ///< its request's penalty window (penalty_last_n) when it has a repeat / frequency / presence penalty, else 0
             bool cached = false;           ///< idle, and its sessions still hold `ids`
             bool cvec = true;              ///< the control vector setting `ids` were read with
+#ifdef STRATA_WITH_LOOP
+            uint64_t loop_key = 0;         ///< and the looped-core mode (its own cache identity: a park of these sessions carries it)
+#endif
             bool img = false;              ///< the conversation has pictures (never reused from the slot)
             // the checkpoint its prompt read took at the last turn boundary (the history before the new turn's
             // header): a client's next turn renders the history again WITHOUT this reply's thinking, so it matches
@@ -17686,7 +17689,13 @@ int main(int argc, char** argv) {
             };
             const bool in_main = live_ok && cvec_cached == sl.cvec && prefix_of(live) &&
                                  imgs_below(live_imgs, (int64_t) sl.ids.size()).empty();
-            if ((!checkpoint_cap && in_main) || conversations.holds(sl.ids, {}, sl.cvec, sl.checks, stages.size())) return;
+            const bool held =
+#ifdef STRATA_WITH_LOOP
+                conversations.holds(sl.ids, {}, sl.cvec, sl.checks, stages.size(), sl.loop_key);
+#else
+                conversations.holds(sl.ids, {}, sl.cvec, sl.checks, stages.size());
+#endif
+            if ((!checkpoint_cap && in_main) || held) return;
             if (conversations.supersedes_richer(sl.ids, {}, sl.checks, sl.cvec)) {
                 // its park would drop (as superseded) the main session's copy of this conversation, and with it the checkpoints the slot
                 // does not hold - an agent's system-prompt root that the next requests borrow (#4420, as 0.2.6 did: the slot is overwritten)
@@ -17723,7 +17732,7 @@ int main(int argc, char** argv) {
             const size_t n_st = stages.size();
             static const std::vector<ImgKey> no_imgs;
 #ifdef STRATA_WITH_LOOP
-            ParkSource src{sl.ids, no_imgs, sl.checks, sl.cvec, 0, *bslot_ss[0][(size_t) b], {},
+            ParkSource src{sl.ids, no_imgs, sl.checks, sl.cvec, sl.loop_key, *bslot_ss[0][(size_t) b], {},
 #else
             ParkSource src{sl.ids, no_imgs, sl.checks, sl.cvec, *bslot_ss[0][(size_t) b], {},
 #endif
@@ -20218,10 +20227,16 @@ int main(int argc, char** argv) {
                     std::vector<int32_t> held = std::move(sl.ids);
                     held.resize((size_t) rd_from);
                     const bool held_cvec = sl.cvec;
+#ifdef STRATA_WITH_LOOP
+                    const uint64_t held_loop_key = sl.loop_key;
+#endif
                     sl = BSlot{};
                     sl.ids = std::move(held);
                     sl.checks = std::move(kept);
                     sl.cvec = held_cvec;
+#ifdef STRATA_WITH_LOOP
+                    sl.loop_key = held_loop_key;
+#endif
                     sl.active = true;
                     sl.x = (int32_t) ids[(size_t) rd_from];
                     sl.p = rd_from;
@@ -21763,6 +21778,9 @@ int main(int argc, char** argv) {
                         sl.ids.assign(c->ids.begin(), c->ids.end() - 1);
                         sl.cached = true;
                         sl.cvec = want_cvec;
+#ifdef STRATA_WITH_LOOP
+                        sl.loop_key = want_loop_key;   // the co-read ran in this request's looped-core mode
+#endif
                         std::printf("BCOK %d %lld\n", c->slot, (long long) sl.ids.size());
                     }
                     std::fflush(stdout);
@@ -21892,6 +21910,9 @@ int main(int argc, char** argv) {
                         sl.partial_from0 = read_from == 0 || resumed_from0;
                         if (planned) sl.partial_plan = plan;   // the resend reads the rest in these chunks
                         sl.cvec = cvec_cached;
+#ifdef STRATA_WITH_LOOP
+                        sl.loop_key = loop_key_cached;   // the read gave way into the slot: the live state's mode
+#endif
                         for (const ConvCheckpoint& c : checks)   // the root / periodic checkpoints of this read
                             if ((int64_t) c.ids.size() <= q && std::equal(c.ids.begin(), c.ids.end(), ids.begin(),
                                     [](int32_t x, int64_t y) { return (int64_t) x == y; }))
@@ -24594,6 +24615,9 @@ int main(int argc, char** argv) {
                         sl.rounds = 0;
                     }
                     sl.cvec = cvec_cached;
+#ifdef STRATA_WITH_LOOP
+                    sl.loop_key = loop_key_cached;   // the admission copied the live state: its looped-core mode
+#endif
                     sl.img = !live_imgs.empty();   // pictures: not matched again by tokens alone, so not cached
                     const ConvCheckpoint* best = nullptr;
                     size_t best_at = 0;   // its place in `checks` (STRATA_SLOT_CKPT_MOVE)

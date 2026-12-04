@@ -781,9 +781,11 @@ public:
             if (e.cvec != cvec) continue;
 #endif
             if (max_tokens_ > 0 && (is_guarded(i) || e.stage_images.size() != stages)) continue;
-            longest = std::max(longest, superseded_prefix_tokens(e, ids, images, checkpoints, false, stages, limit));
-            // (no checkpoint chain to report: the entry the outgoing state extends instead of supersedes)
-            if (max_tokens_ <= 0 && live_extended_by(e, ids, images)) longest = std::max(longest, e.live.ids.size());
+            const size_t n = superseded_prefix_tokens(e, ids, images, checkpoints, false, stages, limit);
+            longest = std::max(longest, n);
+            // else the entry the outgoing state extends instead of supersedes (no checkpoint chain to report)
+            if (n == 0 && max_tokens_ <= 0 && live_extended_by(e, ids, images))
+                longest = std::max(longest, e.live.ids.size());
         }
         return longest;
     }

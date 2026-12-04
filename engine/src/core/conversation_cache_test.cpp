@@ -1988,12 +1988,11 @@ int main() {
         // read-only: nothing taken, nothing evicted
         check(cache.size() == 1 && cache.evictions() == 0 && cache.exact(ids, imgs, true).serial == hit.serial,
               "exact: nothing is taken and no entry evicted by looking");
-        // of two equal entries the most recently parked answers
+        // an equal copy replaces the older one (#342's live-extension rule): exact() then names the copy that stays
         check(cache.put(parked_image({11, 12, 13, 14}, {{2, 0xfeedfaceull}}, true)), "exact: a second copy is parked");
         const auto newer = cache.exact(ids, imgs, true);
-        check(newer.tokens == 4 && newer.index == 1 && newer.serial != hit.serial,
-              "exact: the most recently parked of two equal copies answers");
-        check(cache.size() == 2, "exact: both copies stay parked");
+        check(newer.tokens == 4 && newer.serial != hit.serial, "exact: the newest copy of that state answers");
+        check(cache.size() == 1, "exact: an equal copy replaces the older, copy for copy");
         // a layer split's conversation is spread over its stage images: never one image to restore
         auto split = parked_image({21, 22}, {}, true);
         split.stage_images.emplace_back();

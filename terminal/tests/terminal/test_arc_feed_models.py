@@ -64,7 +64,7 @@ class Tree:
     def plan(self, family: str, model: str, fam: dict, notes=None):
         return adopt.plan(family=family, model=model, model_dir=self.models, data_dir=self.data, src=self.src, context=32768, kv="int8",
                           model_name=f"{fam.get('name', family)}-{model.lower()}", family_def=fam, log=self.root / "x.log", backend="sycl", notes=notes,
-                          pack_name=self.pack.name)
+                          pack_name=self.pack.name, platform="linux")        # the Linux Arc config (Windows Intel writes its own flags: adopt.py win_sycl)
 
 
 class AdoptFeedModels(unittest.TestCase):
@@ -123,7 +123,7 @@ class AdoptFeedModels(unittest.TestCase):
         t = Tree(self.root, "x", ["Q4R-00001-of-00002.gguf", "Q4R-00002-of-00002.gguf"])
         cfg, problems = t.plan("q4rehearsal-a", "X", {"title": "x", "tag": "x-"})
         self.assertIsNone(cfg)
-        self.assertEqual(problems, ["Strata can write the settings itself only for the Qwen3.8-Flash-Next, Swift, Coder and Gyro files, not for q4rehearsal-a"])
+        self.assertEqual(problems, ["Strata can write the settings itself only for the Qwen3.8-Flash-Next, Swift, Coder, Gyro, Inkling-2-Mini and Hy4-Flash files, not for q4rehearsal-a"])
 
     def test_the_built_in_families_are_what_they_were(self):
         t = Tree(self.root, "q2_0", ["Qwen3.8-Flash-Next-Q2_0-00001-of-00002.gguf", "Qwen3.8-Flash-Next-Q2_0-00002-of-00002.gguf"])
@@ -203,7 +203,8 @@ class AppArcPath(unittest.TestCase):
                 mock.patch.object(setup_config, "neutral_profile_if_other_shape", lambda shipped, first, pack, G, say=print: Path(pack) / "expert-profile-4x256.bin"), \
                 mock.patch.object(intel_app, "arc_cards", lambda root="": [dict(A750)]), \
                 mock.patch("strata_cli.launch.adopt.intel_driver", lambda: "i915"), \
-                mock.patch.object(intel_app, "supported_here", lambda platform=None: True):
+                mock.patch.object(intel_app, "supported_here", lambda platform=None: True), \
+                mock.patch.object(sys, "platform", "linux"):      # the Linux Arc route (Windows only runs the packs QFN-B70 gated)
             self.assertEqual(setup.intel_control_setup(a), 0)
         self.assertEqual(fetched, [{"shape": "q4_lite", "title": "Qwen4 Rehearsal"}])
         cfg = json.loads((home / "strata-q4rehearsal-b-ud-q4_k_xl-q4rehearsal-b.json").read_text(encoding="utf-8"))

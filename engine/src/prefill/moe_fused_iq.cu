@@ -50,6 +50,7 @@
 #include "../kernels/cuda/tq_lut_i8.cuh"
 
 #include <algorithm>
+#include <vector>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -70,6 +71,37 @@ void ck(cudaError_t e, const char* what) {
         std::fprintf(stderr, "prefill fused experts (native): %s: %s\n", what, cudaGetErrorString(e));
         std::exit(1);
     }
+}
+
+// STRATA_PF_SYNC_DEBUG=1 (a diagnostic, #7115): the launch check ck() after a launch reports the first error the process has pending, which can come from
+// any earlier kernel of any stream (an "illegal memory access" at "experts_native" names the check, not the kernel).  With the switch on every launch of the
+// native fused kernels is followed by a stream synchronize and, on an error, a line that names THIS launch: stage, pair, rows, experts, tile, grid and the memory
+// kind of the batch's blobs.  Off by default (the synchronize stalls the stream); the default launches and bits are unchanged.
+bool sync_debug() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_PF_SYNC_DEBUG"); return v != nullptr && v[0] == '1'; }();
+    return on;
+}
+template <class B>
+void dbg_sync(cudaStream_t s, const char* stage, const B& b, int gu_type, int d_type, int64_t n, int n_expert, int ww, unsigned grid) {
+    if (!sync_debug()) return;
+    std::vector<int> kind;   // the blobs' memory kinds are asked before the synchronize: after a fault the context answers nothing
+    for (int i = b.e0; i < b.e1; ++i) {
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+        hipPointerAttribute_t pa{};   // the HIP build has no mapping for the CUDA names (fnx_hip.h maps the same two)
+        if (hipPointerGetAttributes(&pa, b.blob[i - b.e0]) == hipSuccess) kind.push_back((int) pa.type);
+#else
+        cudaPointerAttributes pa{};
+        if (cudaPointerGetAttributes(&pa, b.blob[i - b.e0]) == cudaSuccess) kind.push_back((int) pa.type);
+#endif
+        else { cudaGetLastError(); kind.push_back(-1); }
+    }
+    const cudaError_t e = cudaStreamSynchronize(s);
+    if (e == cudaSuccess) return;
+    std::fprintf(stderr, "prefill fused experts (native): STRATA_PF_SYNC_DEBUG: %s of pair %d / %d failed: %s (rows %lld, %d experts in the layer, batch experts [%d, %d), tile ww %d, grid %u)\n",
+                 stage, gu_type, d_type, cudaGetErrorString(e), (long long) n, n_expert, b.e0, b.e1, ww, grid);
+    for (int i = b.e0; i < b.e1; ++i)
+        std::fprintf(stderr, "  blob of expert %d: %p memory type %d%s\n", i, (const void*) b.blob[i - b.e0], kind[(size_t) (i - b.e0)], kind[(size_t) (i - b.e0)] < 0 ? " (not known to the driver)" : "");
+    std::exit(1);
 }
 
 constexpr int AB = 80;                  // activation bytes per 64 values: 64 codes, {d0, d1}, 8 unused
@@ -2314,7 +2346,8 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
     nw_barrier();
     const int ur = tid >> 1, uj = tid & 1;
     const int nwork = spp[ne] * NFB;
-    constexpr bool GU256 = GU && WT != T_Q2_0 && WT != T_Q8_0 && WT != T_NVFP4;
+    constexpr bool KQD256 = !GU && (WT == T_Q4_K || WT == T_Q5_K || WT == T_Q6_K) && D_ROWS_K % 256 == 0;
+    constexpr bool GU256 = (GU && WT != T_Q2_0 && WT != T_Q8_0 && WT != T_NVFP4) || KQD256;
     for (int w = blockIdx.x; w < nwork; w += gridDim.x) {
         const int p = w / NFB, fb = w % NFB;
         int lo = 0, hi2 = ne - 1;
@@ -2579,11 +2612,12 @@ native_f16_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
     const int ur = tid >> 1, uj = tid & 1;   // this thread's decode unit: weight-tile row ur, sub-block uj of a stage
     const uint8_t* wrow = GU ? blob + (ur >= 64 ? geo.up_off : 0) + (size_t) (fb * 64 + (ur & 63)) * geo.gu_row
                              : blob + geo.down_off + (size_t) (fb * ROWS + ur) * geo.d_row;
+    constexpr bool KQD256 = !GU && WT == T_Q6_K && D_ROWS_K % 256 == 0;
     const auto unit = [&](int s) -> const uint8_t* {
-        if (GU) return wrow + (s >> 2) * BS;
+        if (GU || KQD256) return wrow + (s >> 2) * BS;
         return (WT == T_IQ4_NL || WT == T_Q5_0 || WT == T_Q8_0) ? wrow + (2 * s + uj) * BS : wrow + s * BS;
     };
-    const auto sub = [&](int s) { return GU ? 2 * (s & 3) + uj : uj; };
+    const auto sub = [&](int s) { return (GU || KQD256) ? 2 * (s & 3) + uj : uj; };
     uint32_t raw[RW];
     ActStage<BN> as;
     as.init(act, GU ? GU_ACT_LD : H_LD, srow, tid);
@@ -3051,7 +3085,7 @@ bool kq_on() {
 bool f16_gu(int t) {
     return t == T_IQ2_XXS || t == T_IQ2_XS || t == T_IQ2_S || t == T_IQ3_XXS || t == T_IQ3_S || t == T_IQ4_XS;
 }
-bool f16_d(int t) { return t == T_Q2_0 || t == T_IQ4_NL || t == T_Q8_0 || t == T_Q5_0; }
+bool f16_d(int t) { return t == T_Q2_0 || t == T_IQ4_NL || t == T_Q8_0 || t == T_Q5_0 || (t == T_Q6_K && D_ROWS_K % 256 == 0); }
 #if defined(__HIPCC__)
 bool tq_hip_requested();   // (STRATA_PF_FUSED_TQ on HIP: below)
 bool tq_hip_device(const DevInfo& d);   // (the trellis instances on this device: gfx12, gfx1151 by its own rule; below)
@@ -3081,7 +3115,7 @@ bool gu_covered(int t) {
 bool d_covered(int t) {
     return t == T_Q2_0 || t == T_IQ4_NL
 #if defined(__HIPCC__)
-           || ((t == T_Q5_1 || t == T_Q8_0) && kq_on())
+           || ((t == T_Q5_1 || t == T_Q8_0 || ((t == T_Q5_K || t == T_Q6_K) && D_ROWS_K % 256 == 0)) && kq_on())
 #endif
         ;
 }
@@ -3646,7 +3680,8 @@ bool h11p_takes_pair(int gu_type, int d_type) {
     const bool gu_ok = gu_type == T_IQ2_XXS || gu_type == T_IQ2_XS || gu_type == T_IQ2_S ||
                        gu_type == T_IQ3_XXS || gu_type == T_IQ3_S || gu_type == T_IQ4_XS ||
                        gu_type == T_Q2_0 || gu_type == T_Q4_K || gu_type == T_Q5_K;
-    const bool d_ok = d_type == T_Q2_0 || d_type == T_IQ4_NL || d_type == T_Q5_0 || d_type == T_Q5_1 || d_type == T_Q8_0;
+    const bool d_ok = d_type == T_Q2_0 || d_type == T_IQ4_NL || d_type == T_Q5_0 || d_type == T_Q5_1 || d_type == T_Q8_0 ||
+                      ((d_type == T_Q5_K || d_type == T_Q6_K) && D_ROWS_K % 256 == 0);
     return gu_ok && d_ok;
 #else
     (void) gu_type; (void) d_type;
@@ -3746,6 +3781,11 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
             else if (g.d_type == T_Q5_1) STRATA_NH_D(T_Q5_1);
             else if (g.d_type == T_Q8_0) STRATA_NH_D(T_Q8_0);
             else if (g.d_type == T_NVFP4) STRATA_NH_D(T_NVFP4);
+            else if constexpr (D_ROWS_K % 256 == 0) {
+                if (g.d_type == T_Q5_K) STRATA_NH_D(T_Q5_K);
+                else if (g.d_type == T_Q6_K) STRATA_NH_D(T_Q6_K);
+                else STRATA_NH_D(T_IQ4_NL);
+            }
             else STRATA_NH_D(T_IQ4_NL);
 #undef STRATA_NH_D
             ck(cudaGetLastError(), "experts_native (h11p)");
@@ -3832,6 +3872,10 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
             if (g.d_type == T_Q2_0) STRATA_F16_LAUNCH(T_Q2_0, false, f16::D_NFB, ha8, nullptr, dm);
             else if (g.d_type == T_Q8_0) STRATA_F16_LAUNCH(T_Q8_0, false, f16::D_NFB, ha8, nullptr, dm);
             else if (g.d_type == T_Q5_0) STRATA_F16_LAUNCH(T_Q5_0, false, f16::D_NFB, ha8, nullptr, dm);
+            else if constexpr (D_ROWS_K % 256 == 0) {
+                if (g.d_type == T_Q6_K) STRATA_F16_LAUNCH(T_Q6_K, false, f16::D_NFB, ha8, nullptr, dm);
+                else STRATA_F16_LAUNCH(T_IQ4_NL, false, f16::D_NFB, ha8, nullptr, dm);
+            }
             else STRATA_F16_LAUNCH(T_IQ4_NL, false, f16::D_NFB, ha8, nullptr, dm);
         }
         else if (g.d_type == T_TQK7 || g.d_type == T_TQ2_T) {   // (STRATA_PF_FUSED_TQ=1, gfx12; d_covered_on checked it above)
@@ -3846,6 +3890,11 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
         else if (g.d_type == T_Q5_0) STRATA_NW_D(T_Q5_0);
         else if (g.d_type == T_Q5_1) STRATA_NW_D(T_Q5_1);
         else if (g.d_type == T_Q8_0) STRATA_NW_D(T_Q8_0);
+        else if constexpr (D_ROWS_K % 256 == 0) {
+            if (g.d_type == T_Q5_K) native_w11_kernel<T_Q5_K, false><<<g_d, NW_THREADS, 0, s>>>(b, g, tb, ha8, src, nullptr, dm);
+            else if (g.d_type == T_Q6_K) native_w11_kernel<T_Q6_K, false><<<g_d, NW_THREADS, 0, s>>>(b, g, tb, ha8, src, nullptr, dm);
+            else STRATA_NW_D(T_IQ4_NL);
+        }
         else STRATA_NW_D(T_IQ4_NL);
 #undef STRATA_NW_D
 #undef STRATA_F16_LAUNCH
@@ -3892,10 +3941,15 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
         }
         if (g.gu_type == T_Q4_K) launch<T_Q4_K, true>(ww, k_gu, b, g, tb, xa, src, ha, nullptr, s);
         else launch<T_Q5_K, true>(ww, k_gu, b, g, tb, xa, src, ha, nullptr, s);
+        dbg_sync(s, "gate/up", b, g.gu_type, g.d_type, n, n_expert, ww, k_gu);
         if (g.d_type == T_Q8_0) {   // (A2) its own occupancy
             const unsigned k8 = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / weight_rows(ww)), (int64_t) d.sms * d.occ_kq8);
             launch<T_Q8_0, false>(ww, k8, b, g, tb, ha, src, nullptr, dm, s);
-        } else launch<T_Q5_1, false>(ww, k_d, b, g, tb, ha, src, nullptr, dm, s);
+            dbg_sync(s, "down", b, g.gu_type, g.d_type, n, n_expert, ww, k8);
+        } else {
+            launch<T_Q5_1, false>(ww, k_d, b, g, tb, ha, src, nullptr, dm, s);
+            dbg_sync(s, "down", b, g.gu_type, g.d_type, n, n_expert, ww, k_d);
+        }
         ck(cudaGetLastError(), "experts_native");
         return;
     }
@@ -3946,6 +4000,7 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
     }
 #endif
     else launch<T_IQ4_NL, false>(ww, g_d, b, g, tb, ha, src, nullptr, dm, s);
+    dbg_sync(s, "gate/up + down", b, g.gu_type, g.d_type, n, n_expert, ww, g_d);
     ck(cudaGetLastError(), "experts_native");
 }
 

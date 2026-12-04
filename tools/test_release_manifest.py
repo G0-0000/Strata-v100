@@ -76,6 +76,58 @@ class ReleaseManifest(unittest.TestCase):
         finally:
             rm.code_versions = real
 
+    def test_a_control_only_update_of_the_same_release_names_its_own_tag_as_the_engines_source(self):
+        """0.2.21.1: Control 0.1.68 joins the v0.2.21 release, whose engines stay 0.1.67 (no engine built, tag unchanged)."""
+        m = copy.deepcopy(rm.load())
+        m["tag"], m["engines_from"] = "v" + m["product_version"], "v" + m["product_version"]
+        m["control_version"], m["engine_version"] = "0.1.68", "0.1.67"
+        m["assets"] = [a for a in m["assets"] if not a.startswith("strata-engine-")] + ["strata-engine-0.1.67-linux-x86_64-cuda-cuda13.tar.gz"]
+        cmake = {"CMakeLists.txt (engine)": ("0.1.68", "engine_version"), "CMakeLists.txt (Control)": ("0.1.68", "control_version")}
+        real = rm.code_versions
+        try:
+            rm.code_versions = lambda: {**real(), **cmake}
+            self.assertNotIn("CMakeLists.txt (engine) says", "\n".join(rm.check(m)))
+            no_from = copy.deepcopy(m)
+            no_from.pop("engines_from")
+            self.assertIn("CMakeLists.txt (engine) says", "\n".join(rm.check(no_from)))
+        finally:
+            rm.code_versions = real
+
+    def test_a_planned_family_that_still_ships_released_false_fails_the_release_check(self):
+        """0.2.25: Ling was nearly shipped hidden ("released": false). The release plan names the families; each must be released."""
+        import json
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            def put(name, obj):
+                with open(os.path.join(d, name + "-sources.json"), "w", encoding="utf-8") as f:
+                    json.dump(obj, f)
+            put("hidden", {"released": False, "sources": []})
+            put("shown", {"released": True, "sources": []})
+            put("noswitch", {"sources": []})
+            put("stringy", {"released": "yes"})
+            self.assertEqual(rm.release_switch_problems(["shown", "noswitch"], d), [])
+            hidden = rm.release_switch_problems(["hidden"], d)
+            self.assertEqual(len(hidden), 1)
+            self.assertIn('hidden-sources.json: family hidden is planned for this release but ships "released": false', hidden[0])
+            self.assertEqual(len(rm.release_switch_problems(["stringy"], d)), 1)                 # only the real true counts
+            self.assertIn("cannot read", rm.release_switch_problems(["missing"], d)[0])           # a mistyped family name fails too
+            self.assertIn("not a model family id", rm.release_switch_problems(["../x"], d)[0])
+            self.assertEqual(len(rm.release_switch_problems(["shown", "hidden", "stringy"], d)), 2)
+
+    def test_the_manifest_plan_and_the_option_feed_the_check(self):
+        m = copy.deepcopy(rm.load())
+        self.assertEqual(rm.check(m, ["ling32"]), [])                                             # the shipped Ling file is released: true
+        self.assertIn("ling32", m["planned_families"])
+        real = rm.release_switch_problems
+        seen = []
+        try:
+            rm.release_switch_problems = lambda fams, data_dir=None: seen.append(list(fams)) or []
+            rm.check(m, ["inkling", "ling32"])
+            self.assertEqual(seen[-1], ["ling32", "inkling"])                                    # manifest first, no duplicates
+        finally:
+            rm.release_switch_problems = real
+        self.assertEqual(rm.split_families("ling32, hy4  inkling"), ["ling32", "hy4", "inkling"])
+
     def test_installer_names_in_the_manifest_asset_list(self):
         m = rm.load()
         for name in rm.expand(m):

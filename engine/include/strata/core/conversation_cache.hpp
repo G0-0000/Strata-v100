@@ -109,6 +109,10 @@ struct ConversationKvReuse {
     // The conversation the image was captured from (the first stage's only): a park reuses it only for the prefix it
     // shares with the conversation then in the main session (a batch slot may have replaced that session's K/V since).
     std::vector<int32_t> ids;
+#ifdef STRATA_WITH_LOOP
+    // Loop execution mode compatibility key (0 when --loop-adapter is off; prevents cross-mode K/V reuse).
+    uint64_t loop_key = 0;
+#endif
     size_t bytes() const {
         size_t n = kv.capacity() * sizeof(ConversationKv) + stages.capacity() * sizeof(ConversationKvReuse) +
                    ids.capacity() * sizeof(int32_t);
@@ -220,6 +224,9 @@ struct SavedConversation {
     std::vector<ConversationCheckpoint> checkpoints;
     std::vector<ConversationKv> kv; // main layers followed by the draft layer
     bool cvec = true;
+#ifdef STRATA_WITH_LOOP
+    uint64_t loop_key = 0; // looped adapter execution mode key (0 = stock, 1 = T=1 bypass, >=2 = looped config hash)
+#endif
     // with a layer split, the later stages' own images, one per stage, in stage order
     std::vector<SavedConversation> stage_images;
     // STRATA_PARK_ASYNC: set while a background copy fills this image's K/V; its deleter waits for that copy, and as
@@ -381,10 +388,20 @@ public:
     // `stage_kv`: with a layer split, the later stages' restored K/V (one per stage), retained with the first's.
     // `ids`: the conversation the K/V belongs to (take_reuse_for refuses it for any other; none: never reused).
     void retain(std::vector<ConversationKv>&& kv, int64_t tokens,
+#ifdef STRATA_WITH_LOOP
+                std::vector<std::vector<ConversationKv>>&& stage_kv = {}, std::vector<int32_t> ids = {},
+                uint64_t loop_key = 0) {
+#else
                 std::vector<std::vector<ConversationKv>>&& stage_kv = {}, std::vector<int32_t> ids = {}) {
+#endif
         reuse_ = {};
+#ifdef STRATA_WITH_LOOP
+        ConversationKvReuse candidate{std::move(kv), tokens, tokens, {}, std::move(ids), loop_key};
+        for (auto& k : stage_kv) candidate.stages.push_back(ConversationKvReuse{std::move(k), tokens, tokens, {}, {}, loop_key});
+#else
         ConversationKvReuse candidate{std::move(kv), tokens, tokens, {}, std::move(ids)};
         for (auto& k : stage_kv) candidate.stages.push_back(ConversationKvReuse{std::move(k), tokens, tokens, {}, {}});
+#endif
         if (enabled() && candidate.bytes() <= budget_ - bytes_) reuse_ = std::move(candidate);
     }
     void limit_reuse(int64_t first_dirty) {
@@ -397,8 +414,15 @@ public:
     // from, and nothing when they share none.  Without this a park after a batch slot gave its conversation back to the
     // main session wrote the RESTORED conversation's K/V into the new one's image (#1503, a cross-conversation leak).
     template<class Token>
+#ifdef STRATA_WITH_LOOP
+    ConversationKvReuse take_reuse_for(const std::vector<Token>& live, uint64_t loop_key = 0) {
+#else
     ConversationKvReuse take_reuse_for(const std::vector<Token>& live) {
+#endif
         ConversationKvReuse r = std::exchange(reuse_, {});
+#ifdef STRATA_WITH_LOOP
+        if (r.loop_key != loop_key) return {};
+#endif
         const int64_t same = reuse_common_prefix(r, live);
         r.unchanged_tokens = std::min(r.unchanged_tokens, same);
         for (auto& st : r.stages) st.unchanged_tokens = std::min(st.unchanged_tokens, same);
@@ -414,8 +438,13 @@ public:
     }
     // take_reuse_for can use a positive prefix exactly when the first tokens match.
     template<class Token>
+#ifdef STRATA_WITH_LOOP
+    bool has_reuse_for(const std::vector<Token>& live, uint64_t loop_key = 0) const {
+        return retained_tokens() > 0 && reuse_.loop_key == loop_key && !reuse_.ids.empty() && !live.empty() &&
+#else
     bool has_reuse_for(const std::vector<Token>& live) const {
         return retained_tokens() > 0 && !reuse_.ids.empty() && !live.empty() &&
+#endif
                (int64_t) reuse_.ids.front() == (int64_t) live.front();
     }
     bool can_fit(size_t incoming, size_t held = 0) const {
@@ -425,13 +454,22 @@ public:
 
     template<class Token>
     Match best(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images, bool cvec,
-               bool live_only = false) const {
+               bool live_only = false
+#ifdef STRATA_WITH_LOOP
+               ,
+               uint64_t loop_key = 0
+#endif
+               ) const {
         Match best;
         // Ties prefer the most recently parked branch. The caller prefers its
         // already-active state when that offers the same prefix length.
         for (size_t i = entries_.size(); i-- > 0;) {
             const auto& e = entries_[i];
+#ifdef STRATA_WITH_LOOP
+            if (e.cvec != cvec || e.loop_key != loop_key) continue;
+#else
             if (e.cvec != cvec) continue;
+#endif
             auto consider = [&](const ConversationCheckpoint& c, bool live) {
                 const int64_t n = conversation_prefix(c, prompt, images);
                 if (n > best.tokens) best = {i, n, live, serials_[i]};
@@ -466,10 +504,19 @@ public:
     /// continuation of the slot's state is enough. Read-only; no LRU effect.
     template<class Token>
     bool holds(const std::vector<Token>& ids, const std::vector<ConversationImageKey>& images, bool cvec,
-               const std::vector<ConversationCheckpoint>& checkpoints = {}, size_t stages = 0) const {
+               const std::vector<ConversationCheckpoint>& checkpoints = {}, size_t stages = 0
+#ifdef STRATA_WITH_LOOP
+               ,
+               uint64_t loop_key = 0
+#endif
+               ) const {
         const int64_t limit = checkpoint_limit((int64_t) ids.size());
         for (const auto& e : entries_) {
+#ifdef STRATA_WITH_LOOP
+            if (e.cvec != cvec || e.loop_key != loop_key) continue;
+#else
             if (e.cvec != cvec) continue;
+#endif
             if (max_tokens_ > 0) {
                 if (!ids.empty() && e.stage_images.size() == stages && e.live.imgs == images &&
                     std::equal(e.live.ids.begin(), e.live.ids.end(), ids.begin(), ids.end()) &&
@@ -634,16 +681,54 @@ public:
     // The slot count, so a caller that evicts in a loop has a bound it did not invent.
     size_t slots() const { return slots_; }
 
-    // #342: without a cap, a parked copy is superseded when the outgoing chain holds its deepest checkpoint.
-    // With a cap, replacement needs the exact live state and must keep every retained checkpoint and pin.
+    // #342: drop the parked entries an outgoing conversation (its live tokens and checkpoint chain) supersedes:
+    // the same conversation a turn back, whose DEEPEST checkpoint the outgoing chain still holds, so all it adds
+    // is the tail the client rewrote (the reply as it was generated, before the next request re-rendered it) and
+    // checkpoints older than that one.  A subagent's successive turns parked one such copy each, and make_room's
+    // oldest-first eviction then pushed the parent conversation out after `slots` turns.  An entry without
+    // checkpoints, or whose deepest checkpoint the outgoing chain does not hold (another conversation that only
+    // shares the system prompt's root with it), is kept.  Returns how many were dropped.
+    // An entry whose LIVE tokens are a prefix of (or equal to) `ids` (same pictures, same steering, no pinned shared
+    // prefix) is superseded as well: the conversation only appends, so the longer snapshot serves every resume the older
+    // one could.  Without this the older snapshots of a long agent conversation (whose deepest checkpoint the new chain
+    // does not hold) were evicted oldest-first and spilled to the SSD tier, one whole snapshot per turn, for nothing.
+    // With a cap, replacement needs the exact live state and must keep every retained checkpoint and pin instead; a
+    // live extension is not a replacement there.
+    // `dropped_tokens`, when given, receives the token count of each dropped entry.
+    bool live_extended_by(const SavedConversation& e, const std::vector<int32_t>& ids,
+                          const std::vector<ConversationImageKey>& images) const {
+        const size_t n = e.live.ids.size();
+        if (n == 0 || n > ids.size() || e.pinned() || !std::equal(e.live.ids.begin(), e.live.ids.end(), ids.begin())) return false;
+        size_t within = 0;
+        for (const auto& m : images) if (m.start < (int64_t) n) ++within;
+        if (within != e.live.imgs.size()) return false;
+        for (const auto& k : e.live.imgs) {
+            bool found = false;
+            for (const auto& m : images) if (m == k) { found = true; break; }
+            if (!found) return false;
+        }
+        return true;
+    }
     size_t drop_superseded(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
-                           const std::vector<ConversationCheckpoint>& checkpoints, bool cvec) {
+                           const std::vector<ConversationCheckpoint>& checkpoints, bool cvec,
+#ifdef STRATA_WITH_LOOP
+                           std::vector<size_t>* dropped_tokens = nullptr, uint64_t loop_key = 0) {
+#else
+                           std::vector<size_t>* dropped_tokens = nullptr) {
+#endif
         const int64_t limit = checkpoint_limit((int64_t) ids.size());
         size_t dropped = 0;
         for (size_t i = 0; i < entries_.size();) {
             const auto& e = entries_[i];
-            if (e.cvec == cvec && !is_guarded(i) && (max_tokens_ <= 0 || e.stage_images.empty()) &&
-                superseded_prefix_tokens(e, ids, images, checkpoints, false, 0, limit) != 0) {
+#ifdef STRATA_WITH_LOOP
+            const bool same_mode = e.cvec == cvec && e.loop_key == loop_key;
+#else
+            const bool same_mode = e.cvec == cvec;
+#endif
+            if (same_mode && !is_guarded(i) && (max_tokens_ <= 0 || e.stage_images.empty()) &&
+                (superseded_prefix_tokens(e, ids, images, checkpoints, false, 0, limit) != 0 ||
+                 (max_tokens_ <= 0 && live_extended_by(e, ids, images)))) {
+                if (dropped_tokens) dropped_tokens->push_back(e.live.ids.size());
                 bytes_ -= e.bytes();
                 erase(i);
                 ++dropped;
@@ -656,11 +741,21 @@ public:
     // Without a cap, a slot with only the deepest checkpoint could supersede a fuller chain and lose its root (#4420).
     // The capped replacement rule already rules this out.
     bool supersedes_richer(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
+#ifdef STRATA_WITH_LOOP
+                           const std::vector<ConversationCheckpoint>& checkpoints, bool cvec,
+                           uint64_t loop_key = 0) const {
+#else
                            const std::vector<ConversationCheckpoint>& checkpoints, bool cvec) const {
+#endif
         if (max_tokens_ > 0) return false;
         for (size_t i = 0; i < entries_.size(); ++i) {
             const auto& e = entries_[i];
+#ifdef STRATA_WITH_LOOP
+            if (e.cvec != cvec || e.loop_key != loop_key || is_guarded(i) ||
+                superseded_prefix_tokens(e, ids, images, checkpoints) == 0) continue;
+#else
             if (e.cvec != cvec || is_guarded(i) || superseded_prefix_tokens(e, ids, images, checkpoints) == 0) continue;
+#endif
             for (const auto& c : e.checkpoints)
                 if (!holds_checkpoint(c, ids, images, checkpoints)) return true;
         }
@@ -670,13 +765,25 @@ public:
     /// --conversation-cache-park-gain N: the longest prefix in an entry the outgoing state would supersede.
     size_t parked_prefix_tokens(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
                                 const std::vector<ConversationCheckpoint>& checkpoints, bool cvec,
-                                size_t stages = 0) const {
+                                size_t stages = 0
+#ifdef STRATA_WITH_LOOP
+                                ,
+                                uint64_t loop_key = 0
+#endif
+                                ) const {
         size_t longest = 0;
         const int64_t limit = checkpoint_limit((int64_t) ids.size());
         for (size_t i = 0; i < entries_.size(); ++i) {
             const auto& e = entries_[i];
-            if (e.cvec != cvec || (max_tokens_ > 0 && (is_guarded(i) || e.stage_images.size() != stages))) continue;
+#ifdef STRATA_WITH_LOOP
+            if (e.cvec != cvec || e.loop_key != loop_key) continue;
+#else
+            if (e.cvec != cvec) continue;
+#endif
+            if (max_tokens_ > 0 && (is_guarded(i) || e.stage_images.size() != stages)) continue;
             longest = std::max(longest, superseded_prefix_tokens(e, ids, images, checkpoints, false, stages, limit));
+            // (no checkpoint chain to report: the entry the outgoing state extends instead of supersedes)
+            if (max_tokens_ <= 0 && live_extended_by(e, ids, images)) longest = std::max(longest, e.live.ids.size());
         }
         return longest;
     }
@@ -685,7 +792,11 @@ public:
         const size_t n = image.bytes();
         if (!fits_budget(n, held)) return false;
         if (max_tokens_ > 0) return put_capped(std::move(image), n, held);
+#ifdef STRATA_WITH_LOOP
+        drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.cvec, nullptr, image.loop_key);
+#else
         drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.cvec);
+#endif
         if (!make_room(n, held)) return false;
         serials_.push_back(next_serial_);
         try { entries_.push_back(std::move(image)); }
@@ -720,9 +831,14 @@ public:
         if (max_tokens_ > 0) clear_cache_protection(staged);
         auto replaces = [&](size_t i, const SavedConversation& candidate) {
             const auto& old = entries_[i];
+#ifdef STRATA_WITH_LOOP
+            if (is_guarded(i) || old.cvec != candidate.cvec || old.loop_key != candidate.loop_key) return false;
+#else
             if (is_guarded(i) || old.cvec != candidate.cvec) return false;
+#endif
             if (max_tokens_ <= 0)
-                return superseded_prefix_tokens(old, candidate.live.ids, candidate.live.imgs, candidate.checkpoints) != 0;
+                return superseded_prefix_tokens(old, candidate.live.ids, candidate.live.imgs, candidate.checkpoints) != 0 ||
+                       live_extended_by(old, candidate.live.ids, candidate.live.imgs);
             auto covers = [&](const SavedConversation& previous, const SavedConversation& next) {
                 return previous.cvec == next.cvec &&
                        superseded_prefix_tokens(previous, next.live.ids, next.live.imgs, next.checkpoints,
@@ -840,6 +956,9 @@ private:
         auto replaces = [&](size_t i, const SavedConversation& candidate) {
             const auto& old = entries_[i];
             auto covers = [&](const SavedConversation& previous, const SavedConversation& next) {
+#ifdef STRATA_WITH_LOOP
+                if (previous.loop_key != next.loop_key) return false;
+#endif
                 return previous.cvec == next.cvec &&
                        superseded_prefix_tokens(previous, next.live.ids, next.live.imgs, next.checkpoints,
                                                 next.live.pinned) != 0;

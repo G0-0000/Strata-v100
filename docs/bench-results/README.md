@@ -4,7 +4,7 @@ Raw results and short reports from measurement runs, one folder per run, named b
 the Strata version, hardware and method of its own day, and none is a statement about a later release. Current numbers are in the
 [docs](../README.md) and the [README](../../README.md); how to measure is in [BENCHMARK_PROTOCOL.md](../BENCHMARK_PROTOCOL.md).
 
-This page is built by `python tools/bench_results_index.py` (`--check` fails when a folder is missing from it). 143 folders and 3 loose files, 2188 files in all.
+This page is built by `python tools/bench_results_index.py` (`--check` fails when a folder is missing from it). 165 folders and 3 loose files, 2300 files in all.
 
 
 ## 2026-09
@@ -163,7 +163,34 @@ This page is built by `python tools/bench_results_index.py` (`--check` fails whe
 
 | Folder | What | Files |
 | --- | --- | ---: |
+| [2026-11-07-community-rtx-4060-ti-plus-rtx-3090-ud-q5-k-xl](2026-11-07-community-rtx-4060-ti-plus-rtx-3090-ud-q5-k-xl/) | Community benchmark on NVIDIA GeForce RTX 4060 Ti + NVIDIA GeForce RTX 3090 | 3 |
 | [2026-11-14-rdna2-pcie-auto](2026-11-14-rdna2-pcie-auto/) | PcieAuto on gfx103x: the decode miss split from the CPU pool's speed (#4007) | 3 |
+| [2026-11-20-q36-kv-precision](2026-11-20-q36-kv-precision/) | q36 --kv fp32/fp16/fp8/fp4 — memory width for the K/V cache | 1 |
+| [2026-11-20-standard-rtx-3090-7c2c22d0](2026-11-20-standard-rtx-3090-7c2c22d0/) | Strata standard benchmark: NVIDIA GeForce RTX 3090 | 7 |
+| [2026-11-22-community-rtx-4090-qwen3-8-flash-next-unsloth-ud-iq3-xxs](2026-11-22-community-rtx-4090-qwen3-8-flash-next-unsloth-ud-iq3-xxs/) | Community benchmark on NVIDIA GeForce RTX 4090 | 3 |
+| [2026-11-22-community-rx-9070-xt](2026-11-22-community-rx-9070-xt/) | Community benchmark on Radeon RX 9070 XT 16 GB (gfx1201), Linux, Strata 0.2.20 | 34 |
+| [2026-11-22-standard-rtx-5060-ti-31ebb369](2026-11-22-standard-rtx-5060-ti-31ebb369/) | Strata standard benchmark: NVIDIA GeForce RTX 5060 Ti | 8 |
+| [2026-11-23-standard-rx-9070-xt-3900x-0e6041d3](2026-11-23-standard-rx-9070-xt-3900x-0e6041d3/) | Strata standard benchmark: AMD Radeon | 8 |
+| [2026-11-23-standard-rx-9070-xt-3900x-1e463ce6](2026-11-23-standard-rx-9070-xt-3900x-1e463ce6/) | Strata standard benchmark: AMD Radeon | 8 |
+| [2026-11-23-standard-rx-9070-xt-3900x-bbb73d60](2026-11-23-standard-rx-9070-xt-3900x-bbb73d60/) | Strata standard benchmark: AMD Radeon | 8 |
+
+## 2026-12
+
+| Folder | What | Files |
+| --- | --- | ---: |
+| [2026-12-03-community-rtx-5090-qwen4-35b-a3b](2026-12-03-community-rtx-5090-qwen4-35b-a3b/) | Community benchmark on NVIDIA GeForce RTX 5090 (Qwen4-35B-A3B UD-Q4_K_XL +/- Q8_0 MTP) | 4 |
+| [2026-12-03-qwen4-35b-a3b-1x-v100](2026-12-03-qwen4-35b-a3b-1x-v100/) | Community benchmark on Tesla V100-PCIE-16GB | 2 |
+| [2026-12-03-qwen4-35b-a3b-1x-v100-mtp](2026-12-03-qwen4-35b-a3b-1x-v100-mtp/) | Community benchmark on Tesla V100-PCIE-16GB | 2 |
+| [2026-12-03-qwen4-35b-a3b-2x-v100](2026-12-03-qwen4-35b-a3b-2x-v100/) | Community benchmark on Tesla V100-PCIE-16GB + Tesla V100-PCIE-16GB | 2 |
+| [2026-12-03-qwen4-35b-a3b-2x-v100-mtp](2026-12-03-qwen4-35b-a3b-2x-v100-mtp/) | Community benchmark on Tesla V100-PCIE-16GB + Tesla V100-PCIE-16GB | 2 |
+| [2026-12-03-qwen4-35b-a3b-3x-v100](2026-12-03-qwen4-35b-a3b-3x-v100/) | Community benchmark on Tesla V100-PCIE-16GB + Tesla V100-PCIE-16GB + Tesla V100-PCIE-16GB | 2 |
+| [2026-12-04-community-3x-tesla-32gb-qwen4-35b-a3b](2026-12-04-community-3x-tesla-32gb-qwen4-35b-a3b/) | Qwen4-35B-A3B on three 32 GB Tesla cards (2x PG500-216 + 1x V100-PCIE-32GB) | 5 |
+| [2026-12-04-community-radeon-vii-flash-next](2026-12-04-community-radeon-vii-flash-next/) | Community benchmark on N/A | 2 |
+| [2026-12-04-community-radeon-vii-qwen4](2026-12-04-community-radeon-vii-qwen4/) | Community benchmark on N/A | 2 |
+| [2026-12-04-community-rtx-2080-ti-qwen4-35b-a3b-q4km](2026-12-04-community-rtx-2080-ti-qwen4-35b-a3b-q4km/) | Community benchmark on NVIDIA GeForce RTX 2080 Ti | 3 |
+| [2026-12-04-community-rtx-3090-qwen4-35b-a3b](2026-12-04-community-rtx-3090-qwen4-35b-a3b/) | Community benchmark on NVIDIA GeForce RTX 3090 | 2 |
+| [2026-12-04-community-rtx-3090-qwen4-35b-a3b-ud-q4-k-xl](2026-12-04-community-rtx-3090-qwen4-35b-a3b-ud-q4-k-xl/) | Community benchmark on NVIDIA GeForce RTX 3090 | 2 |
+| [2026-12-04-community-rtx-4090-qwen4-35b-a3b-iq3-xxs-iq3xxs](2026-12-04-community-rtx-4090-qwen4-35b-a3b-iq3-xxs-iq3xxs/) | Community benchmark on NVIDIA GeForce RTX 4090 | 2 |
 
 ## Loose files
 

@@ -110,6 +110,7 @@ def install(ram, found, argv, answers=None, extra=(), avx512=False, configs=()):
             mock.patch.object(setup, "vision_threads", lambda logical=None: 6),   # the baseline PC has 12 logical CPUs; the runner's own count must not change the golden config
             mock.patch.object(setup, "page_file_gb", lambda: 16.0),
             mock.patch.object(setup, "is_wsl", lambda: False),
+            mock.patch.object(setup, "is_arm64", lambda: False),   # the golden PC is an x86 PC, whatever runs the tests (a DGX Spark has its own tests, tests/terminal/test_setup_arm64.py); `extra` can still say otherwise
             mock.patch.object(setup, "rotational_disk", lambda p: None),   # #605: the test PC's own disk
             mock.patch.object(setup, "ple_ram_platform_ok", lambda: False),   # 147-verify: the golden configs as on Windows
             mock.patch.object(setup, "free_gb", lambda p: 900.0),
@@ -220,7 +221,7 @@ class Golden(unittest.TestCase):
 
 if __name__ == "__main__":
     if "--write" in sys.argv:
-        GOLDEN.write_text(json.dumps(record(), indent=1, sort_keys=True) + "\n", encoding="utf-8")
+        GOLDEN.write_text(json.dumps(record(), indent=1, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
         print(f"wrote {GOLDEN}")
     else:
         unittest.main()

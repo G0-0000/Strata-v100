@@ -123,6 +123,9 @@ struct ConversationView {
     bool cvec;
     // Keep checkpoints at or below this token count; -1 keeps all of them.
     int64_t checkpoint_limit = -1;
+#ifdef STRATA_WITH_LOOP
+    uint64_t loop_key = 0;
+#endif
 };
 bool conversation_snapshot_bytes(const ConversationView& view, const SessionState& session,
                                  const ModelGeometry& g, const QsaState& draft, size_t& bytes, std::string& error);

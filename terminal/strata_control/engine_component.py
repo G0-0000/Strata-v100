@@ -209,7 +209,9 @@ def cached_notice(root: Path | None = None) -> str | None:
     The notice belongs to the versions the check was made for: it is dropped when Control or the installed engine is not the one
     recorded then (an app install, an update, a rollback), and an engine that is not newer than the installed one is never offered."""
     offers = cached_offers(root)
-    parts = ([f"engine {offers['engine']}"] if offers.get("engine") else []) + ([f"app {offers['app']}"] if offers.get("app") else [])
+    parts = ([f"engine {offers['engine']}"] if offers.get("engine") else []) + \
+            [f"engine {row['version']} for {row.get('title') or shape}" for shape, row in (offers.get("shapes") or {}).items()] + \
+            ([f"app {offers['app']}"] if offers.get("app") else [])
     return f"update available ({', '.join(parts)}): run `strata update`" if parts else None
 
 
@@ -218,7 +220,7 @@ def cached_offers(root: Path | None = None) -> dict:
     check, the installed packages), never the network.  The same rules as `cached_notice`: it belongs to the Control and the packages it was made for,
     and a package that is not newer than the installed one is never offered."""
     base = root or components_dir()
-    none = {"engine": None, "app": None}
+    none = {"engine": None, "app": None, "shapes": {}}
     try:
         last = (json.loads((base / UPDATE_STATE).read_text(encoding="utf-8-sig")).get("last_check") or {})
     except (OSError, ValueError, AttributeError):
@@ -234,7 +236,28 @@ def cached_offers(root: Path | None = None) -> dict:
         engine = None
     if engine and installed and _version_key(str(engine)) <= _version_key(installed):
         engine = None
-    return {"engine": engine or None, "app": app or None}
+    return {"engine": engine or None, "app": app or None, "shapes": _cached_shape_offers(last, base)}
+
+
+def _cached_shape_offers(last: dict, base: Path) -> dict:
+    """The engines of model shapes (Inkling-2-Mini's) the last check found newer: {shape: {"version", "title", "installed"}}.  Same rules as the Strata engine's: a shape
+    engine that is installed now at another version than the one the check was made for, or that is not older than the offer, is not offered."""
+    out: dict = {}
+    shapes = last.get("shapes")
+    if not isinstance(shapes, dict):
+        return out
+    try:
+        from strata_control import shape_engine
+    except Exception:                                   # noqa: BLE001 - informational only
+        return out
+    for shape, row in shapes.items():
+        if not isinstance(row, dict) or not shape_engine.valid(shape) or not row.get("version"):
+            continue
+        have = shape_engine.newest_version(shape, base)
+        if not have or have != row.get("installed") or _version_key(str(row["version"])) <= _version_key(have):
+            continue
+        out[shape] = {"version": str(row["version"]), "title": str(row.get("title") or shape), "installed": have, "bytes": int(row.get("bytes") or 0)}
+    return out
 
 
 def previous_folder(root: Path | None = None) -> str | None:
@@ -1109,6 +1132,79 @@ def hip_preference(archs) -> int:
     return 0 if archs and all(a.startswith("gfx103") for a in archs) else 1
 
 
+#: AMD chips that share the system memory (an iGPU): a card with memory of its own is preferred over them, and an engine build that has
+#: code only for such a chip does not "fit" a PC that also has a discrete card (#6650: an RX 7900 build chosen for an R9700 beside a 780M).
+HIP_IGPU_ARCHS = ("gfx1035", "gfx1036", "gfx1037", "gfx1103", "gfx1150", "gfx1151", "gfx1152", "gfx90c")
+
+
+def _gfx_base(arch) -> str:
+    return str(arch or "").split(":", 1)[0].strip().lower()
+
+
+def hip_counted(present, main: str = "") -> list[str]:
+    """The AMD architectures an engine build has to cover on this PC: the discrete cards, or every card when the PC has only integrated
+    ones (a Strix Halo alone), or just  when that is an integrated chip the person chose. An iGPU beside a discrete card does not count: the model runs on the discrete card, and a build with code for the
+    iGPU only would start and give garbage or be refused there (#6650)."""
+    base = [a for a in (_gfx_base(x) for x in present or ()) if a]
+    if _gfx_base(main) in HIP_IGPU_ARCHS and _gfx_base(main) in base:      # the person pointed the model at the integrated chip (HIP_VISIBLE_DEVICES)
+        return [_gfx_base(main)]
+    discrete = [a for a in base if a not in HIP_IGPU_ARCHS]
+    return discrete or base
+
+
+def hip_covers_main(archs, main: str) -> int:
+    """1 when the build has code for the card the model will run on (`hip_main_arch`), else 0 (also 0 when that card is not known)."""
+    wanted = _gfx_base(main)
+    return 1 if wanted and any(_gfx_base(a) == wanted for a in archs or ()) else 0
+
+
+def hip_cards_present(kfd_root: str | None = None) -> list[dict]:
+    """Linux: ``[{"index", "arch", "vram_gb"}]`` for each AMD GPU of the kernel driver's topology, numbered as the HIP runtime numbers them
+    (GPU nodes in node order). ``vram_gb`` is 0.0 when the memory banks cannot be read. Empty when there is no topology."""
+    root = Path(kfd_root or "/sys/class/kfd/kfd/topology/nodes")
+    try:
+        nodes = sorted((n for n in root.iterdir() if n.name.isdigit()), key=lambda n: int(n.name))
+    except OSError:
+        return []
+    cards: list[dict] = []
+    for node in nodes:
+        try:
+            props = dict(line.split(None, 1) for line in (node / "properties").read_text(encoding="utf-8").splitlines() if len(line.split(None, 1)) == 2)
+            version, simd = int(props.get("gfx_target_version", "0")), int(props.get("simd_count", "0"))
+        except (OSError, ValueError):
+            continue
+        if version <= 0 or simd <= 0:
+            continue
+        vram = 0
+        try:
+            for bank in sorted((node / "mem_banks").iterdir()):
+                text = dict(line.split(None, 1) for line in (bank / "properties").read_text(encoding="utf-8").splitlines() if len(line.split(None, 1)) == 2)
+                if str(text.get("heap_type", "")).strip() in ("1", "2"):
+                    vram += int(str(text.get("size_in_bytes", "0")).strip() or 0)
+        except (OSError, ValueError):
+            pass
+        cards.append({"index": len(cards), "arch": f"gfx{version // 10000}{version // 100 % 100:x}{version % 100:x}", "vram_gb": vram / 2 ** 30})
+    return cards
+
+
+def hip_main_arch(cards: list[dict], environ=None) -> str:
+    """The architecture of the card the model runs on when the person has not said otherwise: the first card of HIP_VISIBLE_DEVICES /
+    ROCR_VISIBLE_DEVICES, else a discrete card before an integrated one, then the most memory (the order setup's ``amd_rank`` uses).
+    "" when `cards` is empty."""
+    cards = [c for c in cards or () if isinstance(c, dict) and c.get("arch")]
+    if not cards:
+        return ""
+    env = os.environ if environ is None else environ
+    for name in ("HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES"):
+        first = str(env.get(name) or "").split(",", 1)[0].strip()
+        if first.isdigit():
+            picked = [c for c in cards if int(c.get("index", -1)) == int(first)]
+            if picked:
+                return _gfx_base(picked[0]["arch"])
+    best = min(cards, key=lambda c: (_gfx_base(c["arch"]) in HIP_IGPU_ARCHS, -round(float(c.get("vram_gb") or 0)), int(c.get("index", 0))))
+    return _gfx_base(best["arch"])
+
+
 def arch_notice(built: tuple[str, ...], here: list[str]) -> str:
     """The plain sentence for an AMD engine that has code for other cards than this computer's (a tester build for another card)."""
     if here and all(a in NO_PACKAGE_HIP for a in here):      # asking for "the RX 6000 build" would send the person to one that does not exist
@@ -1156,7 +1252,8 @@ def resolve(root: Path | None = None, *, backend: str | None = None, target: str
     hip_here = hip_archs_present() if wanted == "hip" else []
     if wanted == "hip" and not hip_here and os.name != "nt":
         hip_here = hip_archs_from_pci()
-    hip_here_base = {a.split(":", 1)[0].lower() for a in hip_here}
+    hip_here_base = set(hip_counted(hip_here))            # the discrete cards; the iGPU only when it is the only one (#6650)
+    hip_main = hip_main_arch(hip_cards_present()) if (wanted == "hip" and len(hip_here_base) > 1) else ""
     have_runtime = runtime if runtime is not None else runtime_version()
     for item in found:
         label = f"{item.version} {item.platform}-{item.backend}"
@@ -1228,7 +1325,8 @@ def resolve(root: Path | None = None, *, backend: str | None = None, target: str
                             base, problems=problems)
     # newest version first; with equal versions the build for the newer driver (the CUDA 13 build beside the CUDA 12 one)
     return max(usable, key=lambda item: (_version_key(item.version), _version_key(item.min_driver.get("nvidia", "0")),
-                                         hip_preference(item.hip_archs), arch_native(item.cuda_archs, archs_here)))
+                                         hip_covers_main(item.hip_archs, hip_main), hip_preference(item.hip_archs),
+                                         arch_native(item.cuda_archs, archs_here)))
 
 
 #: A run config can name its engine as "component:strata-engine" instead of a path: the server then asks the
@@ -1241,24 +1339,75 @@ def is_reference(value: object) -> bool:
     return isinstance(value, str) and value.startswith(REFERENCE_PREFIX)
 
 
+#: A shape's component can hold more than one program (strata-q4-lite: `strata` for the GGUF build, `strata-q4-lite` for the .strata builds). A run config names the one it wants after the
+#: component: "component:strata-q4-lite/strata-q4-lite". Without the suffix the reference is the component's own program (the manifest's exe), exactly as before.
+PROGRAM_SEP = "/"
+PROGRAM_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}")
+
+
+def split_reference(value: object) -> tuple[str, str]:
+    """("strata-q4-lite", "strata-q4-lite") for "component:strata-q4-lite/strata-q4-lite"; ("strata-q4-lite", "") for the plain reference; ("", "") for a value that is not a reference.
+    A program name has no .exe (a trailing one is dropped) and no path."""
+    if not is_reference(value):
+        return "", ""
+    name, _, program = value[len(REFERENCE_PREFIX):].partition(PROGRAM_SEP)
+    name, program = name.strip(), program.strip()
+    if program.lower().endswith(".exe"):
+        program = program[:-4]
+    return name, program
+
+
+def reference_component(value: object) -> str:
+    """The component a reference names, whatever program it asks for ("" when it is not a reference)."""
+    return split_reference(value)[0]
+
+
+def reference_program(value: object) -> str:
+    """The program a reference asks for inside the component ("" = the component's own)."""
+    return split_reference(value)[1]
+
+
+def program_reference(component: str, program: str = "") -> str:
+    """"component:<component>" for no program, "component:<component>/<program>" for one; byte-identical to the plain reference when `program` is empty."""
+    return REFERENCE_PREFIX + component + (PROGRAM_SEP + program if program else "")
+
+
+def program_path(exe: Path, program: str) -> Path:
+    """The sibling program of the component's own program, in the same folder, with the platform's suffix (.exe beside a .exe)."""
+    suffix = ".exe" if (os.name == "nt" or str(exe).lower().endswith(".exe")) else ""
+    return Path(exe).parent / (program + suffix)
+
+
 def expand(value: str, cfg: dict | None = None, *, root: Path | None = None, full: bool = True) -> str:
     """The engine path for `value`: unchanged when it is a path, resolved when it is a component reference. This is the
-    start path, so every file's SHA-256 is checked (`full`): a changed file refuses the start instead of running."""
+    start path, so every file's SHA-256 is checked (`full`): a changed file refuses the start instead of running.
+    "component:<id>/<program>" resolves the component the same way (hashes, signature) and returns that program from the same folder."""
     if not is_reference(value):
         return value
-    name = value[len(REFERENCE_PREFIX):]
+    name, program = split_reference(value)
     backend = (cfg or {}).get("backend")
+    if program and not PROGRAM_RE.fullmatch(program):
+        raise EngineMissing(f"the run config names an unknown program {program!r} of the component {name!r}", root or components_dir())
     if name not in ("", COMPONENT_ID):
         from strata_control import shape_engine
         shape = shape_engine.shape_of_component(name)
         if shape is None:
             raise EngineMissing(f"the run config names an unknown component {name!r}", root or components_dir())
         try:                                              # the engine of a model shape: its own folder, never the Strata engine's
-            return str(resolve(shape_engine.root(shape, root), backend=backend if backend in BACKEND_MATRIX else None, full=full, component_id=name).exe)
+            found = resolve(shape_engine.root(shape, root), backend=backend if backend in BACKEND_MATRIX else None, full=full, component_id=name)
         except EngineIntegrityError:
             raise
         except EngineMissing as exc:
             raise shape_engine.ShapeEngineMissing(shape, exc.reason, shape_engine.root(shape, root), problems=exc.problems, title=(cfg or {}).get("shape_title")) from None
+        if not program:
+            return str(found.exe)
+        wanted = program_path(found.exe, program)
+        if wanted.is_file():
+            return str(wanted)
+        raise shape_engine.ShapeEngineMissing(shape, f"the installed engine {found.version} has no {program}", shape_engine.root(shape, root),
+                                              title=(cfg or {}).get("shape_title"), plain=shape_engine.needs_newer_words(shape, (cfg or {}).get("shape_title")))
+    if program:
+        raise EngineMissing(f"the run config names a program {program!r} of the component {name or COMPONENT_ID!r}, which has only its own", root or components_dir())
     return str(resolve(root, backend=backend if backend in BACKEND_MATRIX else None, full=full).exe)
 
 

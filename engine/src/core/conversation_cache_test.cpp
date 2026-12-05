@@ -667,8 +667,7 @@ int main() {
         check(cache.best(std::vector<int64_t>{1}, {}, true).tokens == 0, "short prompt cannot match");
         check(cache.best(std::vector<int64_t>{}, {}, true).tokens == 0, "empty prompt cannot match");
         cache.put(image({1, 2, 3}));
-        // fork deviation from upstream #342: equal copies coexist; only a strictly longer live snapshot supersedes
-        check(cache.best(a, {}, true).index == 1 && cache.size() == 2, "an equal snapshot stays parked beside the older one (the newest serves)");
+        check(cache.best(a, {}, true).index == 0 && cache.size() == 1, "an equal snapshot replaces the older one (the newest serves)");
     }
     {
         auto s = image({1, 2, 3});
@@ -1130,11 +1129,9 @@ int main() {
         check(cache.parked_prefix_tokens({1, 2, 3, 4, 60, 70, 71}, {}, chain, true) == 5,
               "an appended tail keeps the reported depth at the parked one");
         SavedConversation no_cp = image({1, 2, 3, 9});
-        // fork deviation from upstream #342: equal copies coexist; only a strictly longer live snapshot supersedes
-        check(cache.put(std::move(no_cp)) && cache.parked_prefix_tokens({1, 2, 3, 9}, {}, {}, true) == 0 &&
-              cache.parked_prefix_tokens({1, 2, 3, 9, 10}, {}, {}, true) == 4 &&
+        check(cache.put(std::move(no_cp)) && cache.parked_prefix_tokens({1, 2, 3, 9}, {}, {}, true) == 4 &&
               cache.parked_prefix_tokens({1, 2, 3, 8}, {}, {}, true) == 0,
-              "an entry without checkpoints is reported by its live length, only when a longer state extends it");
+              "an entry without checkpoints is reported by its live length, only when the state extends it");
     }
     {
         ConversationCheckpoint root, shared;
@@ -1991,12 +1988,11 @@ int main() {
         // read-only: nothing taken, nothing evicted
         check(cache.size() == 1 && cache.evictions() == 0 && cache.exact(ids, imgs, true).serial == hit.serial,
               "exact: nothing is taken and no entry evicted by looking");
-        // fork deviation from upstream #342: equal copies coexist; only a strictly longer live snapshot supersedes
+        // an equal copy replaces the older one (#342's live-extension rule): exact() then names the copy that stays
         check(cache.put(parked_image({11, 12, 13, 14}, {{2, 0xfeedfaceull}}, true)), "exact: a second copy is parked");
         const auto newer = cache.exact(ids, imgs, true);
-        check(newer.tokens == 4 && newer.index == 1 && newer.serial != hit.serial,
-              "exact: the most recently parked of two equal copies answers");
-        check(cache.size() == 2, "exact: both equal copies stay parked");
+        check(newer.tokens == 4 && newer.serial != hit.serial, "exact: the newest copy of that state answers");
+        check(cache.size() == 1, "exact: an equal copy replaces the older, copy for copy");
         // a layer split's conversation is spread over its stage images: never one image to restore
         auto split = parked_image({21, 22}, {}, true);
         split.stage_images.emplace_back();

@@ -230,13 +230,11 @@ void full_swap(int fmt, size_t a_tokens, size_t b_tokens) {
     capture(177,ids_b,imgs_b,false,incoming);
     expected_b=incoming;
     capture(13,ids_a,imgs_a,true,expected_a);
-    ConversationCheckpoint above_limit=expected_a.checkpoints.front();
-    above_limit.ids.assign(ids_a.begin(),ids_a.begin()+5);
-    above_limit.pinned=false;
-    expected_a.checkpoints.push_back(std::move(above_limit));
-    SavedConversation kept_a=expected_a;
-    kept_a.checkpoints.pop_back();
-    const ConversationView view_a{ids_a,imgs_a,expected_a.checkpoints,true,3};
+    ConversationCheckpoint later=expected_a.checkpoints.front();
+    later.ids.assign(ids_a.begin(),ids_a.begin()+5);
+    later.pinned=false;
+    expected_a.checkpoints.push_back(std::move(later));
+    const ConversationView view_a{ids_a,imgs_a,expected_a.checkpoints,true};
     const ConversationView view_b{ids_b,imgs_b,expected_b.checkpoints,false};
     constexpr size_t block=37;
     ConversationSwapPlan plan;
@@ -246,8 +244,8 @@ void full_swap(int fmt, size_t a_tokens, size_t b_tokens) {
         check(disabled==0 && !conversation_snapshot_swap_prepare(plan,incoming,view_a,ss,g,&draft.state,disabled,err),
               "default zero does not prepare an exchange");
         SavedConversation old_out, old_readback;
-        check(snap_save(old_out,view_a,ss,g,draft.state,err) && same(old_out,kept_a),
-              "default path captures the outgoing session and the checkpoints within the limit");
+        check(snap_save(old_out,view_a,ss,g,draft.state,err) && same(old_out,expected_a),
+              "default path captures the outgoing session and all checkpoints");
         ConversationCache old_cache(old_out.bytes()+incoming.bytes()+4096,2);
         check(old_cache.put(std::move(old_out)) &&
               conversation_snapshot_restore(incoming,ss,g,draft.state,err)==ConversationRestore::restored,
@@ -277,7 +275,7 @@ void full_swap(int fmt, size_t a_tokens, size_t b_tokens) {
     check(conversation_snapshot_swap(plan,incoming,outgoing,view_a,ss,g,block,reject,err)==ConversationSwap::unavailable,
           "refused admission falls back before exchange");
     check(same(incoming,incoming_before),"pre-write refusal preserves B despite reserved growth");
-    check(snap_save(readback,view_a,ss,g,draft.state,err) && same(readback,kept_a),
+    check(snap_save(readback,view_a,ss,g,draft.state,err) && same(readback,expected_a),
           "pre-write refusal leaves A active");
     std::array<const uint8_t*,2> parked_address{};
     std::array<size_t,2> parked_capacity{};
@@ -319,13 +317,13 @@ void full_swap(int fmt, size_t a_tokens, size_t b_tokens) {
         if (a_tokens<=b_tokens) check(outgoing.kv[i].k.bytes()==parked_capacity[i],
                                        "no extra full K/V allocation when B has enough capacity");
     }
-    check(same(outgoing,kept_a),"outgoing image retains A K/V and the allowed state and checkpoints");
-    check(outgoing.checkpoints.size()==1 && outgoing.checkpoints[0].pinned && outgoing.live.ids.size()==a_tokens,
-          "checkpoint limit keeps the pin and the complete live session");
+    check(same(outgoing,expected_a),"outgoing image retains A K/V and every checkpoint");
+    check(outgoing.checkpoints.size()==2 && outgoing.checkpoints[0].pinned && outgoing.live.ids.size()==a_tokens,
+          "all upstream checkpoints and the complete live session are retained");
     check(snap_save(readback,view_b,ss,g,draft.state,err) && same(readback,expected_b),
           "incoming B K/V and running state are active");
     check(ss.ple_prev[0]==ids_b[ids_b.size()-2] && ss.ple_prev[1]==ids_b.back(),"B PLE window restored");
-    ConversationCache cache(outgoing.bytes()+incoming.bytes()+4096,2,0,3);
+    ConversationCache cache(outgoing.bytes()+incoming.bytes()+4096,2);
     SavedConversation other;
     other.live.ids={9999}; other.live.gdn.resize(64,1); other.cvec=false;
     check(cache.put(std::move(other)) && cache.can_fit(outgoing.bytes(),incoming.bytes()) &&
@@ -335,7 +333,7 @@ void full_swap(int fmt, size_t a_tokens, size_t b_tokens) {
     outgoing=cache.take(1);
     check(conversation_snapshot_restore(outgoing,ss,g,draft.state,err)==ConversationRestore::restored,
           "restore exchanged A");
-    check(snap_save(readback,view_a,ss,g,draft.state,err) && same(readback,kept_a),"A/B/A round trip exact");
+    check(snap_save(readback,view_a,ss,g,draft.state,err) && same(readback,expected_a),"A/B/A round trip exact");
 
     if (fmt==kKvF16 && a_tokens==65 && b_tokens==65) {
         int mib=conversation_cache_swap_default_block_mib;
@@ -345,7 +343,7 @@ void full_swap(int fmt, size_t a_tokens, size_t b_tokens) {
         check(enabled==(size_t(1)<<20) &&
               conversation_snapshot_swap_prepare(plan,incoming,view_a,ss,g,&draft.state,enabled,err) &&
               conversation_snapshot_swap(plan,incoming,outgoing,view_a,ss,g,enabled,accept,err)==ConversationSwap::swapped &&
-              same(outgoing,kept_a), "positive option enables the whole-session exchange");
+              same(outgoing,expected_a), "positive option enables the whole-session exchange");
         check(snap_save(readback,view_b,ss,g,draft.state,err) && same(readback,expected_b),
               "positive option restores B through exchange");
         check(conversation_snapshot_restore(outgoing,ss,g,draft.state,err)==ConversationRestore::restored,

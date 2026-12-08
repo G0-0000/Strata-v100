@@ -1120,10 +1120,6 @@ struct Options {
     /// many tokens, cached history included.  Below it the request uses the active session, its checkpoints and the
     /// batch slots only.  0 = search for every prompt, as before.
     int64_t conversation_cache_min_read_tokens = 0;
-    /// --conversation-cache-max-tokens: park the full conversation and its K/V; omit only checkpoints longer than
-    /// this many tokens (0 = keep all checkpoints). With a cap, only a full live match takes a parked copy.
-    /// Explicit session save/restore is unchanged.
-    int64_t conversation_cache_max_tokens = 0;
     /// --serve: park only after the conversation has advanced this many tokens past the copy it would supersede.
     /// A conversation that moved a few hundred tokens writes a full snapshot again, and the turn after that drops it
     /// (drop_superseded) after writing the same bytes once more, so on a long single conversation every turn pays a
@@ -1154,10 +1150,6 @@ struct Options {
     int64_t prompt_cache_every = 16384;
     bool prompt_cache_tail = false;   // optional extra checkpoint at an existing near-tail chunk boundary
     bool prompt_cache_spread = false;   ///< --prompt-cache-spread: keep checkpoints spread back from the end, not the latest
-    /// --serve: skip an automatic checkpoint (a turn boundary, a message boundary, the near-tail one) less than N tokens
-    /// from the deepest checkpoint the session keeps - the copy would serve almost the same prefix.  The root, an explicit
-    /// pin and the periodic grid (--prompt-cache-every) are exempt.  0 = keep every checkpoint, as before.
-    int64_t prompt_cache_min_gap = 0;
     /// --serve: a prompt read from token 0 is also checkpointed at its first turn boundary - the end of the system
     /// prompt, which every chat of the same client shares - when that is at least N tokens (0 = never)
     int64_t prompt_cache_root = 2048;
@@ -1360,9 +1352,6 @@ void usage() {
                  "  --conversation-cache-park-gain N  --serve: park only after the conversation advanced N tokens past\n"
                  "                       the copy it would supersede, so a turn that grew by a few hundred tokens does not\n"
                  "                       write a whole snapshot that the next turn drops (default 0 = park every turn)\n"
-                 "  --conversation-cache-max-tokens N  --serve: park the full conversation and its K/V; omit only\n"
-                 "                       checkpoints longer than N tokens (default 0 = keep all checkpoints). With a cap,\n"
-                 "                       only a full live match takes a parked copy. Explicit session save/restore is unchanged\n"
                  "  --conversation-cache-rewind-keep N  --serve: when a request resumes this conversation and at most N\n"
                  "                       of its live tokens are past that point (the answer a client that strips reasoning\n"
                  "                       did not send back), skip parking it (default 0 = park; the suffix is re-read only\n"
@@ -1385,9 +1374,6 @@ void usage() {
                  "                       (stage 0 runs the next window while stage 1 verifies this one); docs/MULTI_GPU.md\n"
                  "  --trim-stage-weights a layer split (the default): each GPU loads only its own layers' dense weights\n"
                  "  --prompt-cache-every N  --serve: also checkpoint every N fresh prompt tokens (default 16384, 0 = off)\n"
-                 "  --prompt-cache-min-gap N  --serve: skip a turn, message or near-tail checkpoint less than N tokens from\n"
-                 "                       the deepest one kept (default 0 = keep all; the root, a pin and the\n"
-                 "                       --prompt-cache-every grid are exempt)\n"
                  "  --prompt-cache-tail  --serve, single GPU: one extra checkpoint near the prompt's end, at an existing\n"
                  "                       chunk boundary (default off; requires --prompt-cache and --prompt-cache-every > 0)\n"
                  "  --prompt-cache-spread  --serve: keep the checkpoints spread back from the conversation's end (dense\n"
@@ -4296,14 +4282,14 @@ int main(int argc, char** argv) {
             o.conversation_cache_min_read_tokens = limits.read_min_tokens;
         }
         else if (a == "--conversation-cache-mib" || a == "--conversation-cache-slots" ||
-                 a == "--conversation-cache-min-free-mib" || a == "--conversation-cache-max-tokens" ||
+                 a == "--conversation-cache-min-free-mib" ||
                  a == "--conversation-cache-park-gain" || a == "--conversation-spill-mib" ||
                  a == "--conversation-cache-rewind-keep" ||
                  a == "--session-min-free-mib" || a == "--memory-limit-mib") {
             const std::string value = next(a.c_str());
             int64_t number = 0;
             const auto result = std::from_chars(value.data(), value.data() + value.size(), number);
-            const int64_t limit = (a == "--conversation-cache-slots" || a == "--conversation-cache-max-tokens" ||
+            const int64_t limit = (a == "--conversation-cache-slots" ||
                                    a == "--conversation-cache-park-gain" || a == "--conversation-cache-rewind-keep")
                                       ? INT32_MAX : INT64_MAX / (1024 * 1024);
             if (result.ec != std::errc{} || result.ptr != value.data() + value.size() || number < 0 || number > limit) {
@@ -4312,7 +4298,6 @@ int main(int argc, char** argv) {
             }
             if (a == "--conversation-cache-mib") o.conversation_cache_mib = number;
             else if (a == "--conversation-cache-min-free-mib") o.conversation_cache_min_free_mib = number;
-            else if (a == "--conversation-cache-max-tokens") o.conversation_cache_max_tokens = number;
             else if (a == "--conversation-cache-park-gain") o.conversation_cache_park_gain = number;
             else if (a == "--conversation-cache-rewind-keep") o.conversation_cache_rewind_keep = number;
             else if (a == "--session-min-free-mib") o.session_min_free_mib = number;
@@ -4325,16 +4310,6 @@ int main(int argc, char** argv) {
         else if (a == "--prompt-cache-tail") o.prompt_cache_tail = true;
         else if (a == "--prompt-cache-spread") o.prompt_cache_spread = true;
         else if (a == "--prompt-cache-every") o.prompt_cache_every = std::max(0LL, std::atoll(next("--prompt-cache-every")));
-        else if (a == "--prompt-cache-min-gap") {   // (a negative value is 0 = off; junk, a flag and overflow are refused)
-            const std::string value = next("--prompt-cache-min-gap");
-            int64_t number = 0;
-            const auto result = std::from_chars(value.data(), value.data() + value.size(), number);
-            if (result.ec != std::errc{} || result.ptr != value.data() + value.size()) {
-                std::fprintf(stderr, "%s needs an integer\n", a.c_str());
-                return 2;
-            }
-            o.prompt_cache_min_gap = std::max<int64_t>(0, number);
-        }
         else if (a == "--prompt-cache-root") o.prompt_cache_root = std::max(0LL, std::atoll(next("--prompt-cache-root")));
         else if (a == "--turn-token") o.turn_token = std::atoll(next("--turn-token"));
         else if (a == "--tail-role-token") o.tail_role_token = std::atoll(next("--tail-role-token"));
@@ -14362,12 +14337,6 @@ int main(int argc, char** argv) {
         CheckpointPool ckpt_pool(ckpt_pool_env() || slot_ckpt_move_env(), ckpt_pool_cap_env());
         uint64_t check_clock = 0;   // the checkpoints' LRU clock; creation and every use advance it
         int64_t tail_ckpt_len = -1;   // --prompt-cache-tail: the length of the one tail checkpoint alive (-1 = none)
-        // --prompt-cache-min-gap: the last turn boundary whose checkpoint it skipped (-1 = none).  The next request
-        // restores from an older checkpoint, but the branch past this boundary is still only the reply it replaces -
-        // the park decision below needs the boundary to see that (reply_branch.hpp).  It belongs STRICTLY to the live
-        // branch it was set on: every swap, restore, reset or rollback of that branch clears it (the seams below), so a
-        // restored file's shallow chain is never judged by another conversation's boundary
-        int64_t gap_skipped_turn = -1;
         // --prefill-pipe: the plan of the prompt segment being read (read_part sets it around its runs), for the
         // checkpoints taken inside it
         ConvCheckpoint::PromptPlan seg_plan;
@@ -14413,8 +14382,7 @@ int main(int argc, char** argv) {
         }
         strata::core::ConversationCache conversations(
             o.prompt_cache > 0 ? (size_t) o.conversation_cache_mib * 1024 * 1024 : 0,
-            (size_t) o.conversation_cache_slots, o.conversation_cache_min_tokens, o.conversation_cache_max_tokens);
-        const bool checkpoint_cap = o.conversation_cache_max_tokens > 0;
+            (size_t) o.conversation_cache_slots, o.conversation_cache_min_tokens);
         // The park pools (park_pool_policy.hpp): memory held idle between parks so a park does not pay the first touch of fresh pages.
         //   * the segment pool: one arena for the K/V buffers of parked conversations (STRATA_PARK_SEGPOOL_MIB=N sets its size, 0 turns it
         //     off; unset: min(2 GiB, a quarter of the cache); Linux only, the OS layer of Windows and macOS is not written yet: inert there);
@@ -14580,7 +14548,7 @@ int main(int argc, char** argv) {
         // prompt it serves best reads it back.  Only on pressure: a park that fits in RAM never touches the disk.  A single-stage
         // serve only (a layer split's stage images are not written).  The file format, its identity and its read limits are the
         // session SAVE / RESTORE's.
-        strata::core::ConversationSpill spill(checkpoint_cap);
+        strata::core::ConversationSpill spill;
         std::optional<strata::core::SessionFileIdentity> spill_id;
         strata::core::SpillCost spill_cost;   // only conversations whose re-read costs more than the disk round trip go there
         if (conversations.enabled() && stages.empty() && o.conversation_spill_mib != 0) {
@@ -14804,8 +14772,7 @@ int main(int argc, char** argv) {
                 ParkStage() { strata::core::progress_at("request: parking the previous conversation"); }
                 ~ParkStage() { strata::core::progress_at("request"); strata::core::progress_beat(); }
             } park_stage;
-            // WRITE keeps short side requests from evicting longer conversations. The maximum applies only to
-            // the checkpoints in the parked copy, not to its live state or K/V.
+            // --conversation-cache-min-tokens WRITE: a short conversation is not worth one of the slots.
             const int64_t tokens = (int64_t) src.ids.size();
             if (!conversations.wants(tokens)) {
                 std::fprintf(stderr, "strata serve: conversation cache: skip parking (%zu tokens, below the %lld "
@@ -14813,25 +14780,21 @@ int main(int argc, char** argv) {
                              src.ids.size(), (long long) o.conversation_cache_min_tokens, conversations.size());
                 return true;
             }
-            const int64_t checkpoint_limit = conversations.checkpoint_limit(tokens);
             // With a park pool, no pool memory is given back (shrink, eviction) while device work could still be pending: the GPU is
             // idle at a park, so this costs nothing
             if (segpool != nullptr || ckpt_pool.on()) (void) cudaDeviceSynchronize();
-            // #342: without a cap, drop superseded copies before make_room evicts oldest-first (the copies of this
-            // conversation a turn back hold nothing the outgoing chain does not, apart from the tail it rewrote).
-            // With a cap, put() alone checks coverage and replaces old copies, after capture and physical admission.
+            // #342: before make_room evicts oldest-first, the copies of this conversation a turn back go (they hold
+            // nothing the outgoing chain does not, apart from the tail this conversation rewrote)
             {
                 std::vector<size_t> gone;
-                if (!checkpoint_cap) {
 #ifdef STRATA_WITH_LOOP
-                    const size_t dropped = conversations.drop_superseded(src.ids, src.imgs, src.checks, src.cvec, &gone, src.loop_key);
+                const size_t dropped = conversations.drop_superseded(src.ids, src.imgs, src.checks, src.cvec, &gone, src.loop_key);
 #else
-                    const size_t dropped = conversations.drop_superseded(src.ids, src.imgs, src.checks, src.cvec, &gone);
+                const size_t dropped = conversations.drop_superseded(src.ids, src.imgs, src.checks, src.cvec, &gone);
 #endif
-                    if (dropped)
-                        std::fprintf(stderr, "strata serve: conversation cache: dropped %zu superseded cop%s of this "
-                                     "conversation; parked=%zu\n", dropped, dropped == 1 ? "y" : "ies", conversations.size());
-                }
+                if (dropped)
+                    std::fprintf(stderr, "strata serve: conversation cache: dropped %zu superseded cop%s of this "
+                                 "conversation; parked=%zu\n", dropped, dropped == 1 ? "y" : "ies", conversations.size());
                 // a longer snapshot of the same conversation makes the older ones useless, in RAM and on the SSD tier alike
                 // (never spilled, and a spilled one is deleted with its index file)
                 if (spill.enabled()) {
@@ -14862,11 +14825,9 @@ int main(int argc, char** argv) {
                 ~MergeBack() { if (on && !strata::core::conversation_checkpoints_merge(std::move(cs), checks)) checks.clear(); }
             } merge_back{cs, checks, n_st > 0};
 #ifdef STRATA_WITH_LOOP
-            const strata::core::ConversationView view{src.ids, src.imgs, n_st > 0 ? cs.stage0 : checks, src.cvec,
-                                                      checkpoint_limit, src.loop_key};
+            const strata::core::ConversationView view{src.ids, src.imgs, n_st > 0 ? cs.stage0 : checks, src.cvec, src.loop_key};
 #else
-            const strata::core::ConversationView view{src.ids, src.imgs, n_st > 0 ? cs.stage0 : checks, src.cvec,
-                                                      checkpoint_limit};
+            const strata::core::ConversationView view{src.ids, src.imgs, n_st > 0 ? cs.stage0 : checks, src.cvec};
 #endif
             const int64_t retained_n = src.with_reuse ? conversations.retained_tokens() : 0;
             // a batch slot's image carries no retained K/V (it describes the main session's conversation), and the
@@ -14890,10 +14851,9 @@ int main(int argc, char** argv) {
                 auto& st = stages[k];
                 const strata::core::OnDevice on(st->dev);
 #ifdef STRATA_WITH_LOOP
-                const strata::core::ConversationView view_k{src.ids, src.imgs, cs.parts[k], src.cvec, checkpoint_limit,
-                                                            src.loop_key};
+                const strata::core::ConversationView view_k{src.ids, src.imgs, cs.parts[k], src.cvec, src.loop_key};
 #else
-                const strata::core::ConversationView view_k{src.ids, src.imgs, cs.parts[k], src.cvec, checkpoint_limit};
+                const strata::core::ConversationView view_k{src.ids, src.imgs, cs.parts[k], src.cvec};
 #endif
                 size_t b = 0;
                 if (!strata::core::conversation_snapshot_bytes(view_k, *src.stage_sessions[k], g, draft_of(k), b, err)) {
@@ -14945,9 +14905,8 @@ int main(int argc, char** argv) {
                 const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib * 1024 * 1024;
                 const size_t retained = reuse.bytes() + stage_retained;
                 const size_t additional = estimate > retained ? estimate - retained : 0;
-                // The physical-RAM gate: the incoming snapshot has to fit beside the floor. With a cap, only
-                // reclaim unused memory, leaving all old entries intact if capture or admission fails. Otherwise,
-                // make_room() only balanced the cache's own budget, so a full cache leaves this one short even
+                // The physical-RAM gate: the incoming snapshot has to fit beside the floor.  make_room()
+                // above only balanced the cache's own budget, so a full cache leaves this one short even
                 // though every parked conversation could give its RAM back - and refusing here throws
                 // away the whole prompt read that produced this snapshot (measured: 270k tokens, 96 s).
                 // Evict the least recently active parked conversations until it fits, or until none are
@@ -14977,7 +14936,7 @@ int main(int argc, char** argv) {
                 // OS at once, or the reading could never show them.
                 bool no_progress = false;
                 std::string cannot_help_note;   // #2253: the refusal line's note when no eviction could have made room
-                if (!checkpoint_cap && !fits) {
+                if (!fits) {
                     const strata::core::EvictForRam r = strata::core::evict_for_ram(
                         admit, [&] { return mem ? std::optional<uint64_t>(mem->available) : std::nullopt; },
                         [&]() -> size_t {
@@ -15049,10 +15008,9 @@ int main(int argc, char** argv) {
                     const strata::core::OnDevice on(st->dev);
                     if (cudaDeviceSynchronize() != cudaSuccess) { err = "stage sync failed"; return false; }
 #ifdef STRATA_WITH_LOOP
-                    const strata::core::ConversationView view_k{src.ids, src.imgs, cs.parts[k], src.cvec,
-                                                                checkpoint_limit, src.loop_key};
+                    const strata::core::ConversationView view_k{src.ids, src.imgs, cs.parts[k], src.cvec, src.loop_key};
 #else
-                    const strata::core::ConversationView view_k{src.ids, src.imgs, cs.parts[k], src.cvec, checkpoint_limit};
+                    const strata::core::ConversationView view_k{src.ids, src.imgs, cs.parts[k], src.cvec};
 #endif
                     strata::core::SavedConversation part;
                     if (!strata::core::conversation_snapshot_save(part, view_k, *src.stage_sessions[k], g, draft_of(k), err,
@@ -15069,9 +15027,8 @@ int main(int argc, char** argv) {
                 }
                 if (!strata::core::conversation_memory_admit(
                         mem_after ? std::optional<uint64_t>(mem_after->available) : std::nullopt, 0, floor)) {
-                    // Without a cap, try the SSD tier instead. A failed admission with a cap must leave old entries
-                    // alone on SSD too, so do not start a spill that could evict one to reserve disk space.
-                    if (!checkpoint_cap && spill_put(image, "the RAM floor after the capture")) return true;
+                    // the SSD tier: the captured image is written out and freed instead of thrown away (P2, entry c)
+                    if (spill_put(image, "the RAM floor after the capture")) return true;
                     std::fprintf(stderr, "strata serve: conversation cache: skip parking (RAM floor after capture: %lld MiB needed, %s)\n",
                                  (long long) o.conversation_cache_min_free_mib, ram_note(mem_after).c_str());
                     return true;
@@ -15156,12 +15113,10 @@ int main(int argc, char** argv) {
         std::map<int64_t, std::vector<ConvCheckpoint>> part_at;   // position -> one part per stage
         std::vector<int64_t> part_next(stages.size() + 1, INT64_MAX);
         // a checkpoint of the state after `cur[0, L)`; false only when the copy itself failed.  `parts`: the stages'
-        // states saved at L (a split's mid-prompt checkpoint); without, they are read now (everything is at L).
-        // `gap_exempt`: --prompt-cache-min-gap does not apply to this one (the root, a pin, the periodic grid)
+        // states saved at L (a split's mid-prompt checkpoint); without, they are read now (everything is at L)
         // #613: why the last checkpoint_at failed - a failed device sync is the GPU itself (a hang Windows then resets),
         // not the checkpoint, and the error says so
         std::string ckpt_why;
-        bool ckpt_gap_skipped = false;   // the last checkpoint_at skipped its checkpoint for --prompt-cache-min-gap
         // STRATA_TRACE: what each checkpoint cost - the device syncs, the copies into RAM (the vectors' first fill
         // included), the eviction that frees one - one line per checkpoint; with the prompt's read parts summed per
         // request for a batch admission's line (below, at BADM)
@@ -15178,10 +15133,8 @@ int main(int argc, char** argv) {
             return false;
         };
         StageThreads ckpt_threads;   // STRATA_CKPT_THREADS: the later stages' parts of a checkpoint (started on first use)
-        auto checkpoint_at = [&](int64_t L, std::vector<ConvCheckpoint>* parts = nullptr, bool as_tail = false,
-                                 bool gap_exempt = false) -> bool {
+        auto checkpoint_at = [&](int64_t L, std::vector<ConvCheckpoint>* parts = nullptr, bool as_tail = false) -> bool {
             ckpt_why.clear();
-            ckpt_gap_skipped = false;
             if (o.prompt_cache <= 0 || L < 1) return true;
             for (ConvCheckpoint& c : checks)
                 if ((int64_t) c.ids.size() == L) {
@@ -15189,14 +15142,6 @@ int main(int argc, char** argv) {
                     if (!as_tail && L == tail_ckpt_len) tail_ckpt_len = -1;   // a periodic one lands here: a normal item now
                     return true;
                 }
-            // --prompt-cache-min-gap: the deepest checkpoint still kept is the point this one extends (the chain is
-            // nested prefixes).  Too close to it, the copy serves almost the same prefix: skip it, not an error
-            int64_t last_len = -1;
-            for (const ConvCheckpoint& k : checks) last_len = std::max<int64_t>(last_len, (int64_t) k.ids.size());
-            if (strata::program::conv_cache::checkpoint_gap_skip(L, last_len, o.prompt_cache_min_gap, gap_exempt)) {
-                ckpt_gap_skipped = true;
-                return true;
-            }
             ConvCheckpoint c = parts == nullptr ? ckpt_pool.take() : ConvCheckpoint{};   // (STRATA_CKPT_POOL)
             if (parts == nullptr && ckpt_pool.on()) (c.gdn.empty() ? ck_fresh : ck_from_pool)++;
             if (parts == nullptr) pool_topup();   // the next save finds one ready (between requests only)
@@ -15437,10 +15382,9 @@ int main(int argc, char** argv) {
 #else
                     for (const ConvCheckpoint& k : parts) complete = complete && !k.gdn.empty();
 #endif
-                    // an incomplete set: no checkpoint here.  The periodic grid is exempt from --prompt-cache-min-gap
-                    saved = !complete || checkpoint_at(done, &parts, false, true);
+                    saved = !complete || checkpoint_at(done, &parts);   // an incomplete set: no checkpoint here
                 } else {
-                    saved = checkpoint_at(done, nullptr, tail_checkpoint && !periodic_checkpoint, periodic_checkpoint);
+                    saved = checkpoint_at(done, nullptr, tail_checkpoint && !periodic_checkpoint);
                 }
                 if (!saved) {
                     // #3350: only a GPU that is unwell ends the request; a copy that ran out of memory skips this checkpoint
@@ -16798,12 +16742,9 @@ int main(int argc, char** argv) {
                     slots_all += remote_experts[(size_t) r].resident();
                     mib_all += (int64_t) (remote_experts[(size_t) r].gib() * 1024.0);
                 }
-            // the READ and maximum thresholds are printed only when set: the default line stays the one it always was
+            // the READ threshold is printed only when set: the default line stays the one it always was
             const std::string cache_read_note = o.conversation_cache_min_read_tokens > 0
                 ? " conversation_cache_min_read_tokens=" + std::to_string(o.conversation_cache_min_read_tokens)
-                : std::string();
-            const std::string cache_max_note = o.conversation_cache_max_tokens > 0
-                ? " conversation_cache_max_tokens=" + std::to_string(o.conversation_cache_max_tokens)
                 : std::string();
 #ifdef STRATA_WITH_LOOP
             std::string loop_info_s;
@@ -16820,7 +16761,7 @@ int main(int argc, char** argv) {
                         "expert_slots_primary=%lld expert_cache_primary_mib=%lld spec=%d "
                         "mtp_max=%d lookup=%d vram_free_mib=%lld cvec=%s arena_mib=%lld pool_workers=%d pcie_frac=%.2f "
                         "spec_min_p=%.2f conversation_cache_mib=%lld conversation_cache_slots=%d "
-                        "conversation_cache_min_free_mib=%lld conversation_cache_min_tokens=%lld%s%s "
+                        "conversation_cache_min_free_mib=%lld conversation_cache_min_tokens=%lld%s "
                         "tail_role_token=%lld vram_elastic=%d "
 #ifdef STRATA_WITH_LOOP
                         "prefill_cap=%lld prefill_stages=%d stream_all_min=%lld prefill_pipe=%g%s%s engine=" STRATA_VERSION "\n",
@@ -16838,7 +16779,7 @@ int main(int argc, char** argv) {
                         pool.workers(), o.pcie_frac,
                         o.spec_min_p, (long long) o.conversation_cache_mib, o.conversation_cache_slots,
                         (long long) o.conversation_cache_min_free_mib, (long long) o.conversation_cache_min_tokens,
-                        cache_read_note.c_str(), cache_max_note.c_str(),
+                        cache_read_note.c_str(),
                         (long long) o.tail_role_token, xcache.segmented() ? 1 : 0,
                         // the prompt path: its chunk cap (the VRAM command's relend can lower it later), the stages a
                         // prompt flows through, the chunk size from which a chunk streams every expert, --prefill-pipe
@@ -17691,11 +17632,11 @@ int main(int argc, char** argv) {
                                  imgs_below(live_imgs, (int64_t) sl.ids.size()).empty();
             const bool held =
 #ifdef STRATA_WITH_LOOP
-                conversations.holds(sl.ids, {}, sl.cvec, sl.checks, stages.size(), sl.loop_key);
+                conversations.holds(sl.ids, {}, sl.cvec, sl.loop_key);
 #else
-                conversations.holds(sl.ids, {}, sl.cvec, sl.checks, stages.size());
+                conversations.holds(sl.ids, {}, sl.cvec);
 #endif
-            if ((!checkpoint_cap && in_main) || held) return;
+            if (in_main || held) return;
             if (conversations.supersedes_richer(sl.ids, {}, sl.checks, sl.cvec)) {
                 // its park would drop (as superseded) the main session's copy of this conversation, and with it the checkpoints the slot
                 // does not hold - an agent's system-prompt root that the next requests borrow (#4420, as 0.2.6 did: the slot is overwritten)
@@ -19337,9 +19278,7 @@ int main(int argc, char** argv) {
                         }
                         kept = disk_checks.size();
 #ifdef STRATA_WITH_LOOP
-                        // a session SAVE keeps every checkpoint: the cap is the parked copy's
-                        const strata::core::ConversationView view{live, live_imgs, disk_checks, cvec_cached, -1,
-                                                                  loop_key_cached};
+                        const strata::core::ConversationView view{live, live_imgs, disk_checks, cvec_cached, loop_key_cached};
 #else
                         const strata::core::ConversationView view{live, live_imgs, disk_checks, cvec_cached};
 #endif
@@ -19508,7 +19447,6 @@ int main(int argc, char** argv) {
                     checks = std::move(image.checkpoints);
                     for (const ConvCheckpoint& c : checks) check_clock = std::max(check_clock, c.used);
                     cvec_cached = image.cvec;
-                    gap_skipped_turn = -1;   // the marker was the outgoing branch's; this file's chain knows nothing of it
 #ifdef STRATA_WITH_LOOP
                     loop_key_cached = image.loop_key;
 #endif
@@ -20018,7 +19956,6 @@ int main(int argc, char** argv) {
                 live_ok = false;
                 checks.clear();
                 tail_ckpt_len = -1;
-                gap_skipped_turn = -1;
                 const size_t n_parked = conversations.clear() + spill_clear();   // (the SSD tier's and the writer's too)
                 size_t n_slots = 0, n_running = 0;
                 for (BSlot& sl : bs)
@@ -20156,9 +20093,9 @@ int main(int argc, char** argv) {
             strata::core::ConversationCache::Match parked;   // tokens=0 when not searched: no borrow, no take, no slot read
 #ifdef STRATA_WITH_LOOP
             if (search_parked)
-                parked = conversations.best(ids, req_imgs, want_cvec, checkpoint_cap && !stages.empty(), want_loop_key);
+                parked = conversations.best(ids, req_imgs, want_cvec, want_loop_key);
 #else
-            if (search_parked) parked = conversations.best(ids, req_imgs, want_cvec, checkpoint_cap && !stages.empty());
+            if (search_parked) parked = conversations.best(ids, req_imgs, want_cvec);
 #endif
             // STRATA_SLOT_READ (opt-in: =1, with STRATA_PIPED_MTP; asked for by the server with slot_read=1, which then
             // takes DONE and BADM without a token): the next turn of the conversation an idle slot holds is read IN
@@ -20303,12 +20240,11 @@ int main(int argc, char** argv) {
             // A checkpoint inside ANOTHER parked conversation (a sibling subagent's system prompt and tools, say) is
             // borrowed: its K/V up to there and the checkpoint come over, and that conversation stays parked for its
             // own next turn (ConversationCache::borrows).  Everything else is taken whole, as before.
-            // A layer split restores whole stage images only, so it never borrows. With a cap it only considers full
-            // live matches. A batch slot that holds a longer start of this prompt wins as before.
+            // A layer split restores whole stage images only, so it never borrows. A batch slot that holds a longer
+            // start of this prompt wins as before.
             // The SSD tier (P2): a spilled conversation that gives this prompt a longer start than the session, a batch slot and
             // every RAM entry is read back (the session RESTORE's limits and RAM check); one that does not read back is dropped
-            // and the RAM tier's choice stands. Never borrowed from (it comes back whole), so with a cap the SSD tier
-            // and its writer only consider full live matches.
+            // and the RAM tier's choice stands. Never borrowed from (it comes back whole).
             bool from_ssd = false;
             strata::core::ConversationCache::Match taken = parked;   // the match whose image is restored: RAM's, or the SSD tier's
             // 2c: a conversation the background writer still holds is still in RAM: when it serves this prompt best it is taken
@@ -20319,11 +20255,9 @@ int main(int argc, char** argv) {
                 int64_t held = 0;
                 spill_writer->for_each_held([&](const strata::core::SavedConversation& s) {
 #ifdef STRATA_WITH_LOOP
-                    held = std::max(held, strata::core::conversation_image_prefix(s, ids, req_imgs, want_cvec,
-                                                                                checkpoint_cap, want_loop_key).first);
+                    held = std::max(held, strata::core::conversation_image_prefix(s, ids, req_imgs, want_cvec, want_loop_key).first);
 #else
-                    held = std::max(held, strata::core::conversation_image_prefix(s, ids, req_imgs, want_cvec,
-                                                                                checkpoint_cap).first);
+                    held = std::max(held, strata::core::conversation_image_prefix(s, ids, req_imgs, want_cvec).first);
 #endif
                 });
                 if (held > floor_tokens) {
@@ -20334,11 +20268,9 @@ int main(int argc, char** argv) {
                     std::pair<int64_t, bool> m{0, false};
                     for (size_t i = 0; i < done.size(); ++i) {
 #ifdef STRATA_WITH_LOOP
-                        const auto mi = strata::core::conversation_image_prefix(done[i].item, ids, req_imgs, want_cvec,
-                                                                              checkpoint_cap, want_loop_key);
+                        const auto mi = strata::core::conversation_image_prefix(done[i].item, ids, req_imgs, want_cvec, want_loop_key);
 #else
-                        const auto mi = strata::core::conversation_image_prefix(done[i].item, ids, req_imgs, want_cvec,
-                                                                              checkpoint_cap);
+                        const auto mi = strata::core::conversation_image_prefix(done[i].item, ids, req_imgs, want_cvec);
 #endif
                         if (mi.first > m.first) { m = mi; at = i; }
                     }
@@ -20357,9 +20289,9 @@ int main(int argc, char** argv) {
             spill_reclaim();   // what the writer finished meanwhile is on the SSD tier: its RAM goes back before this request parks
             if (search_parked && !from_ssd && spill.enabled() && spill.size() > 0 && stages.empty()) {
 #ifdef STRATA_WITH_LOOP
-                const auto sp = spill.best(ids, req_imgs, want_cvec, checkpoint_cap, want_loop_key);
+                const auto sp = spill.best(ids, req_imgs, want_cvec, want_loop_key);
 #else
-                const auto sp = spill.best(ids, req_imgs, want_cvec, checkpoint_cap);
+                const auto sp = spill.best(ids, req_imgs, want_cvec);
 #endif
                 const auto sp_entry = sp.tokens > 0 ? spill.find(sp.serial) : std::nullopt;
                 if (sp_entry && sp.tokens > std::max({resume, slot_tokens, parked.tokens}) && spill_id) {
@@ -20490,18 +20422,12 @@ int main(int argc, char** argv) {
             // pin=N: this request resumes exactly at the pinned shared prefix of the conversation the session holds
             // (a sibling query of the last one).  What the last query added past it is its private suffix - a few
             // dozen tokens, cheaper to read than the prefix's whole K/V is to copy to the host - so it is not parked:
-            // With a checkpoint cap, only the active checkpoint's own pin can skip a park, and never on a borrow.
+            // N queries keep one prefix.  A request without pin=, or one that resumes anywhere else, parks as before.
             bool pin_sibling = false;
             if (req_pin > 0 && req_ckpt && o.prompt_cache >= 3 && !from_live && !incoming && slot_source < 0 &&
-                resume == req_pin && live_ok) {
-                for (const ConvCheckpoint& c : checks) {
-                    if ((int64_t) c.ids.size() != resume) continue;
-                    if (checkpoint_cap && (req_pin >= n - 1 || want_cvec != cvec_cached || !starts_with(c.ids, c.imgs)))
-                        continue;
-                    pin_sibling = conversations.skip_pinned_sibling_park(c, borrow);
-                    if (pin_sibling) break;
-                }
-            }
+                resume == req_pin && live_ok)
+                for (const ConvCheckpoint& c : checks)
+                    if ((int64_t) c.ids.size() == resume && c.pinned) pin_sibling = true;
             // The live branch past this request's resume point is only the reply this prompt replaces: the request resumes from
             // the live branch's own turn checkpoint and opens the same assistant turn there again (an OpenAI-style client's
             // next turn sends the reply back without its reasoning; an edited reply; a regenerate).  That branch is not parked:
@@ -20509,7 +20435,6 @@ int main(int argc, char** argv) {
             // this request's path that the next park drops as superseded (reply_branch.hpp).  A real switch (another
             // conversation, a parked one coming back, a batch slot, a borrow, another cvec) parks as before.
             bool reply_replaced = false;
-            int64_t replaced_at = resume;   // the boundary the rule found: the resume point, or the turn one min-gap skipped
             if (!from_live && !incoming && !borrow && slot_source < 0 && lent_slot < 0 && live_ok && !pin_sibling &&
 #ifdef STRATA_WITH_LOOP
                 want_cvec == cvec_cached && want_loop_key == loop_key_cached && resume > 0) {
@@ -20524,34 +20449,20 @@ int main(int argc, char** argv) {
                         reply_replaced = true;
                         break;
                     }
-                // --prompt-cache-min-gap skipped the turn checkpoint this request would have resumed from, so it restores
-                // from an older one and the loop above finds nothing.  The branch past that skipped boundary is still only
-                // the reply this prompt replaces: ask the rule about it (it compares the tokens below it, the role token
-                // and the live pictures), comparing the pictures below it here.  The restore stays at `resume`.
-                if (!reply_replaced && gap_skipped_turn > resume &&
-                    imgs_below(req_imgs, gap_skipped_turn) == imgs_below(live_imgs, gap_skipped_turn) &&
-                    strata::program::live_tail_is_replaced_reply(live, ids, gap_skipped_turn, o.turn_token, live_pictures)) {
-                    reply_replaced = true;
-                    replaced_at = gap_skipped_turn;
-                }
             }
             if (reply_replaced)
                 std::fprintf(stderr, "strata serve: conversation cache: the reply this request replaces is not parked (%lld "
-                                     "tokens past the turn %s at %lld)\n",
-                             (long long) ((int64_t) live.size() - replaced_at),
-                             replaced_at == resume ? "checkpoint" : "boundary (min-gap skipped its checkpoint)",
-                             (long long) replaced_at);
+                                     "tokens past the turn checkpoint at %lld)\n", (long long) ((int64_t) live.size() - resume),
+                             (long long) resume);
             // --conversation-cache-park-gain N: a park now would supersede the entry parked_prefix_tokens() reports (the copy
             // this conversation wrote last), so a conversation that advanced fewer than N tokens since then keeps it:
             // it still holds this conversation's prefix, and re-parking writes the whole snapshot only for the next
             // turn to drop it again.  0 (the default) parks every turn, as before.
             const size_t park_held = !pin_sibling && o.conversation_cache_park_gain > 0
 #ifdef STRATA_WITH_LOOP
-                                         ? conversations.parked_prefix_tokens(live, live_imgs, checks, cvec_cached,
-                                                                              stages.size(), loop_key_cached)
+                                         ? conversations.parked_prefix_tokens(live, live_imgs, checks, cvec_cached, loop_key_cached)
 #else
-                                         ? conversations.parked_prefix_tokens(live, live_imgs, checks, cvec_cached,
-                                                                              stages.size())
+                                         ? conversations.parked_prefix_tokens(live, live_imgs, checks, cvec_cached)
 #endif
                                          : 0;
             const bool park_worth = !pin_sibling && (o.conversation_cache_park_gain <= 0 || park_held == 0 ||
@@ -20621,11 +20532,9 @@ int main(int argc, char** argv) {
                 } swap_stage;
                 try {
 #ifdef STRATA_WITH_LOOP
-                    const strata::core::ConversationView view{live, live_imgs, checks, cvec_cached,
-                        conversations.checkpoint_limit((int64_t) live.size()), loop_key_cached};
+                    const strata::core::ConversationView view{live, live_imgs, checks, cvec_cached, loop_key_cached};
 #else
-                    const strata::core::ConversationView view{live, live_imgs, checks, cvec_cached,
-                        conversations.checkpoint_limit((int64_t) live.size())};
+                    const strata::core::ConversationView view{live, live_imgs, checks, cvec_cached};
 #endif
                     strata::core::ConversationSwapPlan plan;
                     if (strata::core::conversation_snapshot_swap_prepare(plan, *incoming, view, ss, g,
@@ -20702,7 +20611,7 @@ int main(int argc, char** argv) {
                     std::printf("ERR %s\n", err.c_str());
                     return 1;
                 }
-                if (!checkpoint_cap && blocked) {
+                if (blocked) {
                     // the outgoing conversation fits only in the donor's room: it keeps its place, the donor is
                     // taken whole as before (it was validated above)
                     std::fprintf(stderr, "strata serve: conversation cache: no room beside the parked conversation "
@@ -20731,12 +20640,10 @@ int main(int argc, char** argv) {
                     live.clear();
                     live_imgs.clear();
                     checks.clear();
-                    gap_skipped_turn = -1;
                     resume = 0;
                     from_live = false;
                 } else {
                     checks.clear();   // the main session's checkpoints were of the conversation it held before
-                    gap_skipped_turn = -1;   // (the skipped turn boundary was that conversation's)
                     // a read that gave way, the same request again (into its own slot): on with it - its segments and
                     // checkpoints as if it had not stopped
                     if (slot_ck == nullptr && bs[(size_t) slot_source].partial && admit_slot == slot_source) {
@@ -20837,7 +20744,6 @@ int main(int argc, char** argv) {
                 for (const ConvCheckpoint& c : checks)
                     if ((int64_t) c.ids.size() == parked.tokens) { live = c.ids; live_imgs = c.imgs; }
                 cvec_cached = donor->cvec;
-                gap_skipped_turn = -1;   // the donor's branch replaces the one the marker was set on
 #ifdef STRATA_WITH_LOOP
                 loop_key_cached = donor->loop_key;
 #endif
@@ -20895,7 +20801,6 @@ int main(int argc, char** argv) {
                     if (!strata::core::conversation_checkpoints_merge(std::move(cs), checks)) checks.clear();
                 }
                 cvec_cached = incoming->cvec;
-                gap_skipped_turn = -1;   // the parked conversation's branch replaces the one the marker was set on
 #ifdef STRATA_WITH_LOOP
                 loop_key_cached = incoming->loop_key;
 #endif
@@ -20925,7 +20830,6 @@ int main(int argc, char** argv) {
 #endif
                 live_ok = false;
                 checks.clear();
-                gap_skipped_turn = -1;
                 cvec_cached = want_cvec;
 #ifdef STRATA_WITH_LOOP
                 loop_key_cached = want_loop_key;
@@ -20942,11 +20846,6 @@ int main(int argc, char** argv) {
             else
                 checks.erase(std::remove_if(checks.begin(), checks.end(), off_path), checks.end());
             live_ok = false;   // until this request has finished, the session is in between
-            // the centralized backstop: the marker belongs to the branch THIS request reads (its turn boundary sets a
-            // new one below), so any rewind, restore or reset above that was missed leaves no stale boundary behind.
-            // The one read that keeps it: the whole live session reused past the boundary (the thinking-budget
-            // continuation), which finds no new turn boundary to set it again
-            if (!strata::program::conv_cache::gap_marker_keep(from_live, resume, gap_skipped_turn)) gap_skipped_turn = -1;
             // the elastic K/V: the outgoing session is parked and this request rewrites every cell from `resume` on,
             // so cells past this prompt's are no longer anyone's - far more than it needs go back to the cache
             if (kvg.on) {
@@ -22536,10 +22435,8 @@ int main(int argc, char** argv) {
                     break;
                 }
                 at = to;
-                // the tail kind leaves first; the root and an explicit pin are exempt from --prompt-cache-min-gap
                 if ((to == turn_at || to == root_at || to == message_at || to == pin_at) &&
-                    !checkpoint_at(to, nullptr, to == message_at && to != turn_at && to != root_at && to != pin_at,
-                                   to == root_at || to == pin_at)) {
+                    !checkpoint_at(to, nullptr, to == message_at && to != turn_at && to != root_at && to != pin_at)) {   // the tail kind leaves first
                     if (!ckpt_why.empty() || !checkpoint_failure_is_survivable()) {   // #3350: only an unwell GPU ends the request
                         std::printf("ERR saving a conversation checkpoint failed%s\n", ckpt_why.c_str());
                         return 1;
@@ -22547,12 +22444,9 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata serve: checkpoint at %lld skipped: its state could not be copied out (see "
                                          "above); the request goes on without it\n", (long long) to);
                 }
-                // --prompt-cache-min-gap: remember a turn boundary whose checkpoint it skipped for the next request's
-                // park decision; one whose checkpoint was kept needs no memory (it is there to resume from)
-                if (to == turn_at) gap_skipped_turn = ckpt_gap_skipped ? to : -1;
                 if (to == pin_at && !pin_checkpoint(pin_at))
                     std::fprintf(stderr, "strata serve: pin=%lld: its checkpoint was not kept\n", (long long) pin_at);
-                if (trace && to == message_at) {   // only a checkpoint that is there is reported (min-gap may have skipped it)
+                if (trace && to == message_at) {   // only a checkpoint that is there is reported (the capture may have failed)
                     bool kept = false;
                     for (const ConvCheckpoint& c : checks)
                         if ((int64_t) c.ids.size() == message_at) kept = true;

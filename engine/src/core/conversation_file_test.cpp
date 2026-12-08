@@ -200,20 +200,19 @@ int main() {
         SavedConversation restored;
         check(session_file_write(path.string(), image, id, written, error) &&
               session_file_read(path.string(), id, restored, read, error), "round trip a session with a shared checkpoint");
-        ConversationCache cache(1 << 20, 2, 0, 2);
+        ConversationCache cache(1 << 20, 2);
         check(cache.put(std::move(restored)), "repark the file's restored image");
         const auto shared = cache.best(std::vector<int32_t>{1, 2, 9}, {}, true);
-        check(shared.tokens == 2 && !shared.live && cache.borrows(shared),
-              "the deepest checkpoint is still borrowed after file restore and repark");
+        check(shared.tokens == 2 && !shared.live && !cache.borrows(shared),
+              "the deepest checkpoint is still taken after file restore and repark");
         const auto live = cache.best(std::vector<int32_t>{1, 2, 3, 4, 9}, {}, true);
         check(live.tokens == 4 && live.live && !cache.borrows(live), "the restored full live state is still taken");
         const auto unpinned_bytes = slurp(path);
         image.checkpoints.front().pinned = true;
-        image.checkpoints.front().cache_protected = true;
         check(session_file_write(path.string(), image, id, written, error) && slurp(path) == unpinned_bytes,
-              "user pins and cache protection do not change the session file bytes");
-        check(session_file_read(path.string(), id, restored, read, error) && !restored.pinned() &&
-              !restored.checkpoints.front().cache_protected, "an explicit file restore does not invent either pin mark");
+              "a user pin does not change the session file bytes");
+        check(session_file_read(path.string(), id, restored, read, error) && !restored.pinned(),
+              "an explicit file restore does not invent the pin mark");
     }
     // saving over an existing file replaces it (MoveFileExW on Windows, rename elsewhere)
     {
@@ -833,12 +832,12 @@ int main() {
         duplicate.checkpoints.back().imgs = donor.live.imgs;
         auto continued = duplicate.live.ids;
         continued.push_back(99);
-        ConversationCache cache(1 << 25, 2, 0, 1000);
-        check(cache.put(std::move(donor)) && cache.put(std::move(duplicate)), "park two branches with one representative");
+        ConversationCache cache(1 << 25, 2);
+        check(cache.put(std::move(donor)) && cache.put(std::move(duplicate)), "park two branches sharing one pin");
         const auto match = cache.best(continued, chain[0].imgs, true);
         const auto* parked = cache.find(match.serial);
-        check(match.live && parked && parked->pinned() && !parked->checkpoints.front().cache_protected,
-              "the branch about to be restored has a user pin without slot protection");
+        check(match.live && parked && parked->pinned(),
+              "the branch about to be restored has a user pin");
         auto active = cache.take(match.index);
         check(session_save_checkpoints(active.checkpoints, live, agree, out, why) && out.size() == 1 &&
               out[0].pinned && same_checkpoint(out[0], chain[0]),

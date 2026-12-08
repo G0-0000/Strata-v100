@@ -262,8 +262,8 @@ private:
 };
 
 /// The SSD tier's entries: parked conversations written as session files into this process's namespace, oldest first.
-/// What stays in RAM per entry is the token ids and picture keys of its live state and each checkpoint, with user pins
-/// for the capped cache (no running state, no K/V). put() deletes the oldest entries when the budget needs the room, and never
+/// What stays in RAM per entry is only what matching needs: the token ids and picture keys of its live state and of each
+/// checkpoint (no running state, no K/V).  put() deletes the oldest entries when the budget needs the room, and never
 /// leaves a partial file behind; take() reads an entry back under the caller's read limits and removes it either way (a
 /// file that does not read back is not tried again).
 /// Thread-safe (P2 step 2c: a background writer puts while the serve loop matches and takes): the entry list and the budget are
@@ -280,11 +280,9 @@ public:
         uint64_t loop_key = 0;
 #endif
         uint64_t used = 0;                               // last use (written, matched-and-read): the least recently used goes first
-        ConversationCheckpoint live;                     // ids, images and process-local user pin
-        std::vector<ConversationCheckpoint> checkpoints;   // ids, images and process-local user pin
+        ConversationCheckpoint live;                     // ids and images only
+        std::vector<ConversationCheckpoint> checkpoints;   // ids and images only
     };
-
-    explicit ConversationSpill(bool preserve_pins = false) : preserve_pins_(preserve_pins) {}
 
     /// `persist`: the tier lives in the stable folder of persist->model and keeps its entries across restarts: those of the files
     /// whose identity is `*persist` (model and config) are adopted (`*adopted` counts them, oldest use first), any other file of
@@ -379,13 +377,12 @@ public:
     /// The entry and the prefix it gives `prompt`, by the RAM cache's rule (ConversationCache::best): its live state or a
     /// checkpoint, same pictures, same steering; ties prefer the newest.  Reach it by `serial` (find / take_serial).
     template <class Token>
-    ConversationCache::Match best(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images,
-                                  bool cvec, bool live_only = false
 #ifdef STRATA_WITH_LOOP
-                                  ,
-                                  uint64_t loop_key = 0
+    ConversationCache::Match best(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images,
+                                  bool cvec, uint64_t loop_key = 0) const {
+#else
+    ConversationCache::Match best(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images, bool cvec) const {
 #endif
-                                  ) const {
         std::lock_guard<std::mutex> lk(mu_);
         ConversationCache::Match m;
         for (size_t i = entries_.size(); i-- > 0;) {
@@ -400,8 +397,7 @@ public:
                 if (n > m.tokens) m = {i, n, live, e.serial};
             };
             consider(e.live, true);
-            if (!live_only)
-                for (const auto& c : e.checkpoints) consider(c, false);
+            for (const auto& c : e.checkpoints) consider(c, false);
         }
         return m;
     }
@@ -411,13 +407,11 @@ public:
     bool take_serial(uint64_t serial, const SessionFileIdentity& id, const SessionReadLimits& limits, SavedConversation& out,
                      std::string& error) {
         std::filesystem::path f;
-        Entry entry;   // the pin marks no file keeps: a copy, since a persistent entry stays listed
         {
             std::lock_guard<std::mutex> lk(mu_);
             const size_t i = index_locked(serial);
             if (i == SIZE_MAX) { error = "no such SSD entry"; return false; }
             f = entries_[i].file;
-            if (preserve_pins_) entry = entries_[i];
             if (ns_.persistent()) {   // kept: a restart finds it again; the next spill that extends it replaces it
                 entries_[i].used = ++tick_;
                 std::error_code ec;
@@ -437,18 +431,7 @@ public:
         } else if (!ok) {
             drop_serial(serial);   // (a file that does not read back is not tried again)
         }
-        if (ok) {
-            // The directory preserves the user pin, not slot protection; the RAM cache assigns that on put().
-            if (preserve_pins_ && image.cvec == entry.cvec && image.checkpoints.size() == entry.checkpoints.size()) {
-                auto restore_pin = [](ConversationCheckpoint& c, const ConversationCheckpoint& saved) {
-                    c.pinned = saved.pinned && c.ids == saved.ids && c.imgs == saved.imgs;
-                };
-                restore_pin(image.live, entry.live);
-                for (size_t i = 0; i < image.checkpoints.size(); ++i)
-                    restore_pin(image.checkpoints[i], entry.checkpoints[i]);
-            }
-            out = std::move(image);
-        }
+        if (ok) out = std::move(image);
         return ok;
     }
     bool take(size_t i, const SessionFileIdentity& id, const SessionReadLimits& limits, SavedConversation& out, std::string& error) {
@@ -677,14 +660,12 @@ private:
         budget_.drop(entries_[i].bytes);
         entries_.erase(entries_.begin() + (std::ptrdiff_t) i);
     }
-    ConversationCheckpoint stub(const ConversationCheckpoint& c) const {
+    static ConversationCheckpoint stub(const ConversationCheckpoint& c) {
         ConversationCheckpoint s;
         s.ids = c.ids;
         s.imgs = c.imgs;
-        s.pinned = preserve_pins_ && c.pinned;
         return s;
     }
-    const bool preserve_pins_;
     mutable std::mutex mu_;
     SpillNamespace ns_;
     SpillBudget budget_;
@@ -696,13 +677,12 @@ private:
 /// steering): for the images the background writer still holds in RAM.  {tokens, live}; tokens 0 = none.
 template <class Token>
 std::pair<int64_t, bool> conversation_image_prefix(const SavedConversation& s, const std::vector<Token>& prompt,
-                                                   const std::vector<ConversationImageKey>& images, bool cvec,
-                                                   bool live_only = false
 #ifdef STRATA_WITH_LOOP
-                                                   ,
-                                                   uint64_t loop_key = 0
+                                                   const std::vector<ConversationImageKey>& images, bool cvec,
+                                                   uint64_t loop_key = 0) {
+#else
+                                                   const std::vector<ConversationImageKey>& images, bool cvec) {
 #endif
-                                                   ) {
     std::pair<int64_t, bool> m{0, false};
 #ifdef STRATA_WITH_LOOP
     if (s.cvec != cvec || s.loop_key != loop_key) return m;
@@ -711,11 +691,10 @@ std::pair<int64_t, bool> conversation_image_prefix(const SavedConversation& s, c
 #endif
     const int64_t l = conversation_prefix(s.live, prompt, images);
     if (l > m.first) m = {l, true};
-    if (!live_only)
-        for (const auto& c : s.checkpoints) {
-            const int64_t n = conversation_prefix(c, prompt, images);
-            if (n > m.first) m = {n, false};
-        }
+    for (const auto& c : s.checkpoints) {
+        const int64_t n = conversation_prefix(c, prompt, images);
+        if (n > m.first) m = {n, false};
+    }
     return m;
 }
 

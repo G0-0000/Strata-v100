@@ -164,12 +164,12 @@ void test_cache_and_spill_isolation() {
     CHECK(cache.put(make_saved(prompt, k2)));
     CHECK(cache.size() == 2);
 
-    // `best` identifies a parked conversation by its loop key: the fifth argument in the loop build (an ordinary
-    // match, never a live-only one), absent without the adapter.
+    // `best` identifies a parked conversation by its loop key: the fourth argument in the loop build, absent
+    // without the adapter.
 #ifdef STRATA_WITH_LOOP
-    const auto m1 = cache.best(extended64, {}, true, false, k1);
-    const auto m2 = cache.best(extended64, {}, true, false, k2);
-    const auto m0 = cache.best(extended64, {}, true, false, 0);
+    const auto m1 = cache.best(extended64, {}, true, k1);
+    const auto m2 = cache.best(extended64, {}, true, k2);
+    const auto m0 = cache.best(extended64, {}, true, 0);
 #else
     const auto m1 = cache.best(extended64, {}, true);
     const auto m2 = cache.best(extended64, {}, true);
@@ -184,8 +184,8 @@ void test_cache_and_spill_isolation() {
     CHECK(cache.drop_superseded(extended, {}, {}, true, nullptr, k1) == 1);
     CHECK(cache.size() == 1);
 #ifdef STRATA_WITH_LOOP
-    CHECK(cache.best(extended64, {}, true, false, k1).tokens == 0);
-    CHECK(cache.best(extended64, {}, true, false, k2).tokens == (int64_t) prompt.size());
+    CHECK(cache.best(extended64, {}, true, k1).tokens == 0);
+    CHECK(cache.best(extended64, {}, true, k2).tokens == (int64_t) prompt.size());
 #else
     CHECK(cache.best(extended64, {}, true).tokens == 0);
     CHECK(cache.best(extended64, {}, true).tokens == (int64_t) prompt.size());
@@ -243,9 +243,9 @@ void test_cache_and_spill_isolation() {
         CHECK(spill.size() == 2);
 
 #ifdef STRATA_WITH_LOOP
-        const auto b1 = spill.best(extended64, {}, true, false, k1);
-        const auto b2 = spill.best(extended64, {}, true, false, k2);
-        const auto b0 = spill.best(extended64, {}, true, false, 0);
+        const auto b1 = spill.best(extended64, {}, true, k1);
+        const auto b2 = spill.best(extended64, {}, true, k2);
+        const auto b0 = spill.best(extended64, {}, true, 0);
 #else
         const auto b1 = spill.best(extended64, {}, true);
         const auto b2 = spill.best(extended64, {}, true);
@@ -264,9 +264,9 @@ void test_cache_and_spill_isolation() {
         CHECK(spill.open(spill_dir, 16ull << 20, serr, nullptr, &id, &adopted));
         CHECK(adopted == 2);
 #ifdef STRATA_WITH_LOOP
-        CHECK(spill.best(extended64, {}, true, false, k1).tokens == (int64_t) prompt.size());
-        CHECK(spill.best(extended64, {}, true, false, k2).tokens == (int64_t) prompt.size());
-        CHECK(spill.best(extended64, {}, true, false, 0).tokens == 0);
+        CHECK(spill.best(extended64, {}, true, k1).tokens == (int64_t) prompt.size());
+        CHECK(spill.best(extended64, {}, true, k2).tokens == (int64_t) prompt.size());
+        CHECK(spill.best(extended64, {}, true, 0).tokens == 0);
 #else
         CHECK(spill.best(extended64, {}, true).tokens == (int64_t) prompt.size());
         CHECK(spill.best(extended64, {}, true).tokens == (int64_t) prompt.size());
@@ -275,8 +275,8 @@ void test_cache_and_spill_isolation() {
         // Supersede k1 only; k2 must remain on SSD.
         CHECK(spill.drop_superseded(extended, {}, true, k1).size() == 1);
 #ifdef STRATA_WITH_LOOP
-        CHECK(spill.best(extended64, {}, true, false, k1).tokens == 0);
-        CHECK(spill.best(extended64, {}, true, false, k2).tokens == (int64_t) prompt.size());
+        CHECK(spill.best(extended64, {}, true, k1).tokens == 0);
+        CHECK(spill.best(extended64, {}, true, k2).tokens == (int64_t) prompt.size());
 #else
         CHECK(spill.best(extended64, {}, true).tokens == 0);
         CHECK(spill.best(extended64, {}, true).tokens == (int64_t) prompt.size());

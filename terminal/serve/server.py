@@ -4711,6 +4711,9 @@ class Service:
         self.api_monitor = False
         self.api_requests = collections.deque(maxlen=100)  # bounded I/O in memory; no headers or API keys
         self.request_trace = threading.local()
+        # STRATA_LAST_REQUEST_FILE: write the newest accepted request to one file (overwritten each time), so a
+        # hard power loss leaves the last request on disk. Off unless set; atomic replace avoids a half-written JSON.
+        self.last_request_file = os.environ.get("STRATA_LAST_REQUEST_FILE", "").strip() or None
         self.history = collections.deque(maxlen=500)    # the last finished requests, newest last (GET /metrics)
         # since the server started (the Monitor's totals, issue #35)
         self.totals = {"since": time.time(), "requests": 0, "prompt_tokens": 0, "reused": 0, "output_tokens": 0,
@@ -5810,6 +5813,24 @@ class Service:
 
     def begin_request(self, path, req):
         """#332: a monitor record for this request, or None when the monitor is off (nothing is kept then)."""
+        if self.last_request_file:
+            # One file, overwritten on every accepted request: the last request survives a hard power loss.
+            # Write through fsync (page cache would be lost on a hard reset) then atomically replace, so a reader
+            # never sees a half-written JSON. Independent of api_monitor, which is an in-memory UI feature.
+            try:
+                inp, inp_truncated = self._bounded_pretty_json(req)
+                payload = {"id": uuid.uuid4().hex[:12], "started_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                           "path": path, "model": req.get("model") or self.model, "stream": bool(req.get("stream")),
+                           "input_truncated": inp_truncated, "input": inp}
+                target = Path(self.last_request_file)
+                tmp = target.with_name(target.name + ".tmp")
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(payload, f, ensure_ascii=False, indent=2)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp, target)
+            except OSError:
+                pass                                      # a full or read-only disk must never fail the request
         if not self.api_monitor:
             return None
         inp, inp_truncated = self._bounded_pretty_json(req)

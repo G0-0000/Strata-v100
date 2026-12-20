@@ -21,6 +21,17 @@ class ReleaseManifest(unittest.TestCase):
         self.assertNotIn("0.2.9", fixed)
         self.assertIn("Strata-%s-linux-x86_64.AppImage.sig" % m["product_version"], fixed)
 
+    def test_a_held_installer_stays_named_at_its_old_version(self):
+        """0.2.29: the Mac dmg stays on v0.2.28. The pages keep naming it; --check does not ask for it in the asset list; the other two names still follow the product version."""
+        m = copy.deepcopy(rm.load())
+        m["held_installers"] = ["Strata-0.2.1-macos-arm64.dmg"]
+        names = rm.expand(m)
+        self.assertEqual(len(names), 2)
+        self.assertFalse(any(n.endswith("macos-arm64.dmg") for n in names))
+        m["held_installers"] = []                                  # nothing held: all three installers follow the product version
+        self.assertEqual(len(rm.expand(m)), 3)
+        self.assertEqual(rm.held_installers(rm.load()), set(rm.load().get("held_installers") or []))
+
     def test_version_lines_are_rewritten_and_a_second_pass_changes_nothing(self):
         m = rm.load()
         page, regex, keys = [r for r in rm.LINES if r[0] == "AGENTS.md"][0]
@@ -123,7 +134,7 @@ class ReleaseManifest(unittest.TestCase):
         try:
             rm.release_switch_problems = lambda fams, data_dir=None: seen.append(list(fams)) or []
             rm.check(m, ["inkling", "ling32"])
-            self.assertEqual(seen[-1], ["ling32", "inkling"])                                    # manifest first, no duplicates
+            self.assertEqual(seen[-1], list(dict.fromkeys(m["planned_families"] + ["inkling", "ling32"])))   # manifest first, no duplicates (0.2.35: the manifest plans more than ling32)
         finally:
             rm.release_switch_problems = real
         self.assertEqual(rm.split_families("ling32, hy4  inkling"), ["ling32", "hy4", "inkling"])

@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import contextlib
 import datetime as dt
+import hashlib
 import json
 import os
 import re
@@ -262,6 +263,7 @@ class State:
                 json.dump(self.data, stream, indent=1, sort_keys=True)
                 stream.write("\n")
             _atomic_mod.replace(temp, self.path)
+            _ENGINE_MEMO.clear()          # the pin or the bookkeeping may have changed: the engine a start picks is answered again (#7614)
         finally:
             if os.path.exists(temp):
                 os.unlink(temp)
@@ -314,6 +316,18 @@ def _amd_card_names() -> list[str]:
         return []
 
 
+def _installed_model_cuda_devices(environ=None) -> list[int] | None:
+    """The NVIDIA cards (nvidia-smi numbers) the run config of an installed model names: the same config the update's test start uses (discover_run_config).  None when there is none or it
+    names no card; best effort, never raises."""
+    try:
+        path = discover_run_config(environ)
+        if path is None:
+            return None
+        return ec.cuda_devices_of_config(json.loads(Path(path).read_text(encoding="utf-8")))
+    except Exception:                                       # noqa: BLE001 - a card list that cannot be read leaves every card counted
+        return None
+
+
 def detect_hardware(environ=None) -> dict:
     """What the package choice depends on. Read-only probes of tools that are already installed (nvidia-smi, rocminfo, sysfs);
     ``STRATA_ENGINE_BACKEND`` overrides the backend like it does for a start. Anything unreadable is left empty, which the
@@ -331,11 +345,22 @@ def detect_hardware(environ=None) -> dict:
     if backend == "cuda":
         hw["nvidia_driver"] = ec.nvidia_driver_version()
         hw["cuda_archs"] = ec.cuda_archs_present()
+        if len(hw["cuda_archs"]) > 1:                          # several cards: the cards an installed model runs on decide the build (#8520), else every card counts
+            devices = _installed_model_cuda_devices(environ)
+            if devices:
+                hw["cuda_devices"] = devices
+                hw["cuda_archs"] = ec.narrow_archs(hw["cuda_archs"], devices)
     elif backend == "hip":
         hw["gfx"] = _gfx_names()
         hw["gpu_names"] = _amd_card_names()
         if len(ec.hip_counted(hw["gfx"])) > 1:                 # several cards: the one the model runs on picks between builds (#6650)
             hw["gfx_main"] = ec.hip_main_arch(ec.hip_cards_present(), environ) if os.name != "nt" else ""
+    elif backend == "sycl" and hw["platform"].startswith("windows"):
+        from strata_control import intel_app                   # Control 0.1.78: the Windows SYCL packages are built for bmg-g31 only (feed.engine_fit_reasons reads this)
+        hw["intel_archs"] = intel_app.windows_intel_archs()
+    elif backend == "sycl" and hw["platform"].startswith("linux"):
+        from strata_control import intel_app                   # the Linux follow-up: the same PCI-id table from /sys/class/drm; [] = not readable (a package built ahead of time is then refused)
+        hw["intel_archs"] = intel_app.linux_intel_archs()
     return hw
 
 
@@ -610,12 +635,48 @@ def _manifest_sha(folder: Path) -> str:
     return transfer.sha256_file(folder / ec.MANIFEST)
 
 
-def installed_engine(root: Path, hardware: dict) -> tuple[ec.EngineComponent | None, str | None]:
-    """(the engine a start would use, why not). A package that fails its integrity check is reported, not hidden."""
+#: (#7614) `installed_engine` resolves with `full=True`, which hashes every file of every installed engine package that fits this PC —
+#: by far the largest cost of an update run, and one `strata update` asked the same question three times (one decision per pass) plus
+#: once for the prune check. One answer is remembered per (folder, backend, runtime, what the disk holds): a changed package or state
+#: file gives another key, and `State.save()` drops the whole memo, so nothing that changed the pin or the packages inside this process
+#: is ever answered from before the change. A few small reads instead of hashing the engine bytes again.
+_ENGINE_MEMO: dict = {}
+_ENGINE_MEMO_MAX = 8                    # roots, not answers: one per components folder this process looked at (tests make many)
+
+
+def _engine_world(root: Path) -> tuple:
+    """A cheap fingerprint of everything `ec.resolve` reads besides backend and runtime: every package's manifest content and the
+    update state file's stat (the pin a start honours lives in it). Small reads only, no engine bytes (#7614)."""
+    packages = []
     try:
-        return ec.resolve(root, backend=hardware.get("backend"), full=True, runtime=hardware.get("runtime")), None
-    except ec.EngineMissing as exc:
-        return None, str(exc)
+        for folder in sorted(ec.engine_dir(root).iterdir(), key=lambda item: item.name):
+            try:
+                packages.append((folder.name, hashlib.sha256((folder / ec.MANIFEST).read_bytes()).hexdigest()))
+            except OSError:
+                packages.append((folder.name, None))
+    except OSError:
+        pass
+    try:
+        info = (root / ec.UPDATE_STATE).stat()
+        state_file = (info.st_mtime_ns, info.st_size)
+    except OSError:
+        state_file = None
+    return tuple(packages), state_file
+
+
+def installed_engine(root: Path, hardware: dict) -> tuple[ec.EngineComponent | None, str | None]:
+    """(the engine a start would use, why not). A package that fails its integrity check is reported, not hidden.
+    The full resolve is remembered per disk state (#7614); `State.save()` and a changed folder or state file invalidate it."""
+    key = (str(root), hardware.get("backend"), hardware.get("runtime"), _engine_world(Path(root)))
+    if key not in _ENGINE_MEMO:
+        if len(_ENGINE_MEMO) >= _ENGINE_MEMO_MAX:
+            _ENGINE_MEMO.clear()
+        try:
+            answer = (ec.resolve(root, backend=hardware.get("backend"), full=True, runtime=hardware.get("runtime")), None)
+        except ec.EngineMissing as exc:
+            answer = (None, str(exc))
+        _ENGINE_MEMO[key] = answer
+    return _ENGINE_MEMO[key]
 
 
 def _engine_view(component: ec.EngineComponent | None) -> dict | None:
@@ -711,6 +772,12 @@ def _choose_engine(feed: feedmod.Feed, ctx: Context, state: State) -> tuple[dict
               "reasons": reasons, "status": "none-for-this-pc", "download_bytes": 0,
               "previous": section.get("previous"), "pinned": section.get("pinned"),
               "problem": missing_reason if installed is None and missing_reason and "holds no engine" not in missing_reason else None}
+    if installed is None and missing_reason and "failed its integrity check" in missing_reason:
+        # #10186: nothing usable is installed because a copy is damaged: say which, so the app and `strata update --check` can offer the repair (the update is the repair).
+        # (Only this case hashes the copies again; with a usable engine the check hashes the offered version's folder once, below.)
+        damaged = damaged_engines(ctx.components, ctx.hardware)
+        if damaged:
+            report["damaged"] = damaged
     if offered is None:
         if not feed.engine:
             report["status"] = "not-in-feed"
@@ -735,7 +802,9 @@ def _choose_engine(feed: feedmod.Feed, ctx: Context, state: State) -> tuple[dict
         report["status"] = "available"
     # The offered engine is already installed (the person switched to an older one for a test): the update only makes it the engine in use again,
     # with nothing to download. A version the person switched away from is never hidden from the update (owner, 11-01).
-    local = installed_copy(ctx.components, offered)
+    local, damaged_copy = _copy_state(ctx.components, offered) if report["status"] == "available" else (None, None)
+    if damaged_copy is not None:                            # #10186: the folder is the offered version's, its manifest is the feed's, its files are not: the update downloads a clean copy
+        report["damaged"] = [damaged_copy]
     if report["status"] == "available" and local:
         report["installed_locally"] = local
         report["download_bytes"] = 0
@@ -784,15 +853,52 @@ def _failed_by_an_older_control(mark: dict) -> bool:
     return mark.get("control") != mine if mine else mark.get("control") is None
 
 
-def installed_copy(root: Path, pkg: feedmod.EnginePackage) -> str | None:
-    """The installed package folder that is byte for byte the feed's ``pkg`` (same name, same manifest hash), or None."""
+def _copy_state(root: Path, pkg: feedmod.EnginePackage) -> tuple[str | None, dict | None]:
+    """(the folder's name, None) when the installed package folder is byte for byte the feed's ``pkg`` (same name, same manifest hash, and every file the
+    hash the manifest names); (None, {folder, version, backend, problem}) when its manifest is the feed's but a file is missing or differs (a corrupt or
+    partial download, #10186); (None, None) when there is no such folder. Every file is hashed once."""
     folder = ec.engine_dir(root) / folder_name(pkg)
     try:
         if (folder / ec.MANIFEST).is_file() and _manifest_sha(folder) == pkg.manifest_sha256:
-            return folder.name
+            try:
+                ec.verify(ec.read_manifest(folder), full=True)
+                return folder.name, None
+            except ec.ComponentProblem as exc:
+                return None, {"folder": folder.name, "version": pkg.version, "backend": pkg.backend, "problem": str(exc)}
     except OSError:
         pass
-    return None
+    return None, None
+
+
+def installed_copy(root: Path, pkg: feedmod.EnginePackage) -> str | None:
+    """The installed package folder that is byte for byte the feed's ``pkg``, or None. A damaged one is not "installed": switching to it made the start
+    refuse it, and the update then threw the clean copy it had just downloaded away (#10186)."""
+    return _copy_state(root, pkg)[0]
+
+
+def damaged_engines(root: Path, hardware: dict | None = None) -> list[dict]:
+    """The installed engine packages of this PC's platform whose files are not what their manifest says (a missing or changed file, #10186), each as
+    {folder, version, backend, problem}; the plain words of the first difference are the problem. Every file is hashed (the same check a start makes), so this is
+    for the update check and the engine list, never for a path a person waits on. Reads only."""
+    out: list[dict] = []
+    try:
+        found, _ = ec.scan(root)
+    except (OSError, ec.ComponentProblem):
+        return out
+    platform_name = (hardware or {}).get("platform")
+    wanted = ec.split_backend((hardware or {}).get("backend"))[0] if (hardware or {}).get("backend") else None
+    for item in found:
+        if platform_name and item.platform != platform_name:
+            continue
+        if wanted and item.backend != wanted:               # the copies for another make of card are none of this PC's business
+            continue
+        try:
+            ec.verify(item, full=True)
+        except ec.ComponentProblem as exc:
+            out.append({"folder": item.root.name, "version": item.version, "backend": item.backend, "problem": str(exc)})
+        except Exception:                                   # noqa: BLE001 - a copy that cannot be read at all is not claimed to be "damaged" by this list
+            continue
+    return out
 
 
 def _serving_or_empty(ctx: Context) -> list[dict]:
@@ -1048,6 +1154,8 @@ def _config_component_id(source) -> str:
         return "strata-inkling"
     if exe_base.startswith("strata-ling32"):
         return "strata-ling32"
+    if exe_base.startswith("strata-nemochonk"):
+        return "strata-nemochonk"
     arch = str(cfg.get("arch") or "").strip().lower()
     if arch in ("hy4flash", "hy4"):
         return "strata-hy4"
@@ -1055,6 +1163,8 @@ def _config_component_id(source) -> str:
         return "strata-inkling"
     if arch == "ling32":
         return "strata-ling32"
+    if arch == "nemochonk":
+        return "strata-nemochonk"
     if arch == "qwen4exp_q4_lite":                       # Qwen4-35B-A3B: the shape engine of q4_lite (strata_control/qwen4_family.py COMPONENT)
         return "strata-q4-lite"
     args = cfg.get("args")
@@ -1068,7 +1178,7 @@ def _config_component_id(source) -> str:
         native = next((arg_list[i + 1] for i, a in enumerate(arg_list) if a in ("--native", "--model") and i + 1 < len(arg_list)), "")
         low = native.lower()
         if low.endswith(".strata"):
-            return "strata-inkling" if "inkling" in low else "strata-ling32" if "ling-3.2" in low else "strata-q4-lite" if "qwen4-35b-a3b" in low else "strata-hy4"
+            return "strata-inkling" if "inkling" in low else "strata-ling32" if "ling-3.2" in low else "strata-nemochonk" if "nemochonk" in low else "strata-q4-lite" if "qwen4-35b-a3b" in low else "strata-hy4"
         if arg_set & _SHAPE_ONLY_FLAGS:                  # --vram-experts-gb and the like belong to a shape engine, never to `strata`
             return "strata-inkling" if "inkling" in low else "strata-hy4"
     return ec.COMPONENT_ID
@@ -1391,6 +1501,20 @@ TEST_ENV = {"STRATA_PLE_AUTO_RAM": "0"}
 _TEST_DROP_FLAGS = ("--vision",)
 
 
+def text_only_test_config(cfg: dict) -> dict:
+    """The run config of an engine update's test start, text only (GitHub #5266: on a Blackwell card the new engine's picture reader crashed at its start, and every engine update on that PC was rejected,
+    because the config's "vision" section made the server start the reader even with --vision taken out of the args).  The test asks one thing: does the engine start and answer a token.  So: no "vision" section
+    and the Read pictures box off (the server then adds no --vision), no draft layer ("mtp": false, drafting off) and none of the Qwen4 sidecar keys.  The run config on disk is not changed."""
+    out = dict(cfg)
+    out.pop("vision", None)
+    out["ui_vision_enabled"] = False
+    out["mtp"] = False
+    out["drafting"] = "off"
+    for key in ("qwen4_mtp", "qwen4_mtp_mode", "qwen4_mtp_spec"):
+        out.pop(key, None)
+    return out
+
+
 def light_test_args(args: list) -> list:
     """The saved model's engine options made light for the test start (#3842): a short context, no KV kept in VRAM and no picture reader. The
     test asks whether the NEW engine loads and answers one token, not whether this card holds the model's 262,144-token settings next to the
@@ -1560,6 +1684,7 @@ def default_test_start(stage_root: Path, component: ec.EngineComponent, ctx: Con
         cfg["exe"] = ec.program_reference(target_comp, program)
         cfg["backend"] = component.backend
         cfg.pop("lib_dirs", None)
+        cfg = text_only_test_config(cfg)                             # the test proves the engine starts and answers: no picture reader, no draft layer, whatever the run config says (GitHub #5266)
         if isinstance(cfg.get("args"), list):
             cfg["args"] = light_test_args(cfg["args"])
         mine = sorted(str(k) for k in (cfg.get("env") if isinstance(cfg.get("env"), dict) else {}))
@@ -1594,10 +1719,10 @@ def default_test_start(stage_root: Path, component: ec.EngineComponent, ctx: Con
         with _patched_environ(env):
             os.environ.pop("STRATA_API_KEY", None)
             profiles.create(name, str(config_path))
-            started = None
             try:
+                # The isolated owner also stops its server if the updater exits before it can finish cleanup.
                 started = runtime.start(name, wait=min(ctx.test_timeout, 600), shutdown_timeout=20,
-                                        on_status=_test_progress(ctx, component))
+                                        die_with_pid=os.getpid(), on_status=_test_progress(ctx, component))
                 if started.get("ok") and started.get("state") == "ready" and started.get("generation_ready") is not True:
                     # a server that loads its model on the first request is "ready" without having generated anything:
                     # force the load and the one-token probe, because that is what the new engine has to be able to do
@@ -1605,11 +1730,7 @@ def default_test_start(stage_root: Path, component: ec.EngineComponent, ctx: Con
                     started = {**started, **runtime.verify(name, timeout=min(ctx.test_timeout, 600), load=True)}
                 if not started.get("ok") or started.get("state") != "ready" or started.get("generation_ready") is not True:
                     _keep_log(sandbox, component, ctx)
-                    _keep_records(sandbox, component, ctx)
                     raise _test_start_failure(component, started, ctx, _log_tail(sandbox, component))
-                _keep_log(sandbox, component, ctx)
-                return {"mode": "full", "model": cfg.get("model_name") or source.stem, "state": started["state"],
-                        "generation_ready": True, "detail": "started, answered a one-token probe, stopped"}
             except TestStartFailed:
                 _keep_log(sandbox, component, ctx)
                 _keep_records(sandbox, component, ctx)
@@ -1620,9 +1741,20 @@ def default_test_start(stage_root: Path, component: ec.EngineComponent, ctx: Con
                 raise TestStartFailed(component.version, f"{type(exc).__name__}: {exc}") from None
             finally:
                 try:
-                    runtime.stop(name, timeout=60)
-                except Exception:                       # noqa: BLE001 - stopping a sandbox is best effort
-                    pass
+                    stopped = runtime.stop(name, timeout=60)
+                    stop_error = (None if stopped.get("ok") and stopped.get("state") == "stopped"
+                                  else stopped.get("error") or stopped.get("state") or "no stop confirmation")
+                except Exception as exc:               # noqa: BLE001 - keep the original error if the probe already failed
+                    stop_error = f"{type(exc).__name__}: {exc}"
+            _keep_log(sandbox, component, ctx)
+            if stop_error is not None:
+                _keep_records(sandbox, component, ctx)
+                logs = updates_dir(ctx.components) / "logs" / f"test-start-{component.version}-failed"
+                raise UpdateError(f"The updater could not confirm that the test server stopped ({stop_error}). "
+                                  "Your current engine is unchanged. Run `strata update` again. "
+                                  f"If it fails again, report it with the logs in {logs}.")
+            return {"mode": "full", "model": cfg.get("model_name") or source.stem, "state": started["state"],
+                    "generation_ready": True, "detail": "started, answered a one-token probe, stopped"}
     finally:
         shutil.rmtree(longpath.long_path(sandbox), ignore_errors=True)
 
@@ -1817,9 +1949,29 @@ def _finish_engine_install(ctx: Context, state: State, pkg: feedmod.EnginePackag
         live.mkdir(parents=True, exist_ok=True)
         final = live / name
         staged_folder = stage_root / "engine" / name
+        damaged_copy: Path | None = None
         if final.exists():
             if (final / ec.MANIFEST).is_file() and _manifest_sha(final) == pkg.manifest_sha256:
-                shutil.rmtree(longpath.long_path(staged_folder), ignore_errors=True)       # already installed byte for byte: only the state changes
+                try:
+                    ec.verify(ec.read_manifest(final), full=True)
+                    whole = True
+                except (OSError, ec.ComponentProblem):
+                    whole = False
+                if whole:
+                    shutil.rmtree(longpath.long_path(staged_folder), ignore_errors=True)       # already installed byte for byte: only the state changes
+                else:
+                    # #10186: the manifest is the feed's but a file is cut short or changed (a corrupt or partial download): the clean copy just downloaded and
+                    # checked replaces it. The damaged folder is moved aside first (never half-overwritten) and deleted once the switch worked.
+                    ctx.say("repair", f"The installed engine {pkg.label} is damaged; replacing it with the clean copy from the signed feed", component="engine")
+                    damaged_copy = live / ".damaged" / final.name
+                    shutil.rmtree(longpath.long_path(live / ".damaged"), ignore_errors=True)
+                    (live / ".damaged").mkdir(parents=True, exist_ok=True)
+                    _move_dir(final, damaged_copy)
+                    _move_dir(staged_folder, final)
+                    try:
+                        dedupe_engine_files(ec.read_manifest(final), root)
+                    except (ec.ComponentProblem, OSError):
+                        pass
             else:
                 final = live / f"{name}-{pkg.manifest_sha256[:8]}"
                 _move_dir(staged_folder, final)
@@ -1850,6 +2002,8 @@ def _finish_engine_install(ctx: Context, state: State, pkg: feedmod.EnginePackag
             (live / ".rejected").mkdir(parents=True, exist_ok=True)
             if final.exists():
                 _move_dir(final, live / ".rejected" / final.name)
+            if damaged_copy is not None and damaged_copy.exists() and not final.exists():
+                _move_dir(damaged_copy, final)                # the repair did not take: the folder is as it was (still damaged, still listed as such)
             raise UpdateError(f"the new engine was not accepted after the switch ({exc}); the previous engine is unchanged", 6) from None
         previous = before_installed.root.name if before_installed and before_installed.root.name != final.name else section.get("previous")
         section["previous"] = previous
@@ -1866,6 +2020,8 @@ def _finish_engine_install(ctx: Context, state: State, pkg: feedmod.EnginePackag
         section["skipped"] = skipped
         after_identity = preset_marks.identity_of(chosen, pkg.manifest_sha256)
         mark = preset_marks.mark_engine_changed(before_identity, after_identity, base=ctx.state_base)
+        if damaged_copy is not None:                      # the repair worked: the damaged copy has no use any more
+            shutil.rmtree(longpath.long_path(live / ".damaged"), ignore_errors=True)
         removed = prune_old_engines(root, active=chosen, section=section)
         previous = section.get("previous")
         state.history({"at": (ctx.now or dt.datetime.now(dt.timezone.utc)).isoformat(), "action": "update-engine",
@@ -1966,6 +2122,7 @@ def switch_engine(ctx: Context, state: State, name: str, target: ec.EngineCompon
     previous / skipped bookkeeping: `strata components rollback` and `use_engine` (Settings > Engine, `strata components use`) both come here."""
     section = state.section("engine")
     section.pop("unproven", None)                     # (#5400) an engine the person chose, or went back to, is never switched away from by itself
+    section.pop("pin_by", None)                       # whoever pins through here is a person (fall_back_from_unproven marks its own pin "fallback" afterwards)
     current, _ = installed_engine(ctx.components, ctx.hardware)
     leaving = current.root.name if current else None
     before_identity = preset_marks.identity_of(current, _manifest_sha(current.root)) if current else None
@@ -2070,6 +2227,55 @@ def mark_proven(root: Path | None = None, hardware: dict | None = None) -> bool:
         return False
 
 
+def expire_fallback_pin(root: Path | None = None, *, hardware: dict | None = None) -> dict | None:
+    """A pin that Strata made itself (fall_back_from_unproven: the engine it went back to) does not outlive a NEWER engine on this computer.  Before, such a pin stayed until
+    the person ran an update by hand, whatever app or Control update brought the newer engine, and the app kept saying "the engine you chose".  The newer engine becomes the one in
+    use again and "unproven": its first real start is its test (a failure goes back once more and remembers the version in failed_unproven, so this never loops).  Left alone: a pin
+    the person made (rollback, `components use`: no pin_by), a newer engine that already failed (failed / failed_unproven), no newer engine.  Returns what changed, else None."""
+    root = Path(root) if root else ec.components_dir()
+    # Every start comes through here: looking is read-only and cheap (no `.updates` folder is made for a computer that never updated, no lock, no hardware probe)
+    # until the file says there is a pin of Strata's own to judge.
+    if not (updates_dir(root) / "state.json").is_file():
+        return None
+    peek = State(root).data.get("engine")
+    if not isinstance(peek, dict) or not peek.get("pinned") or peek.get("pin_by") != "fallback":
+        return None
+    hardware = hardware if hardware is not None else detect_hardware()
+    try:
+        with update_lock(root):
+            state = State(root)
+            section = state.section("engine")
+            pin = section.get("pinned")
+            if not pin or section.get("pin_by") != "fallback":
+                return None
+            try:
+                pinned = ec.read_manifest(ec.engine_dir(root) / pin)
+            except (ec.ComponentProblem, OSError):
+                return None
+            section.pop("pinned", None)
+            state.save()                                  # a pick reads the pin from the file: judged without it
+            best = None
+            try:
+                best, _ = installed_engine(root, hardware)
+            except Exception:                             # noqa: BLE001
+                best = None
+            failed = set(section.get("failed_unproven") or {}) | set(section.get("failed") or {})
+            if best is None or best.root.name == pin or feedmod.version_key(best.version) <= feedmod.version_key(pinned.version) or best.version in failed:
+                section["pinned"] = pin                  # nothing newer that may be tried: the pin stays
+                state.save()
+                return None
+            now = dt.datetime.now(dt.timezone.utc).isoformat()
+            section.pop("pin_by", None)
+            section["previous"] = pin
+            section["unproven"] = {"version": best.version, "folder": best.root.name, "previous": pin, "at": now}
+            state.history({"at": now, "action": "expire-fallback-pin", "from": pinned.version, "to": best.version, "ok": True,
+                           "detail": "a newer engine is installed: the automatic fallback to the older one ends; the newer one is tried by the next start"})
+            state.save()
+            return {"from": pinned.version, "to": best.version}
+    except (UpdateError, Busy, OSError):
+        return None
+
+
 def fall_back_from_unproven(root: Path | None = None, *, hardware: dict | None = None, emit: Callable[[dict], None] = lambda event: None,
                             serving: Callable[[], list[dict]] = serving_now) -> dict | None:
     """The first real start with an unproven engine failed (#5400): go back to the previous engine (rollback_engine: nothing downloaded), once.
@@ -2090,6 +2296,8 @@ def fall_back_from_unproven(root: Path | None = None, *, hardware: dict | None =
         section = state.section("engine")
         section.pop("unproven", None)
         section.setdefault("failed_unproven", {})[u["version"]] = (dt.datetime.now(dt.timezone.utc)).isoformat()
+        if section.get("pinned"):
+            section["pin_by"] = "fallback"             # Strata's own pin, not the person's: expire_fallback_pin lets a newer engine through
         section["skipped"] = [v for v in section.get("skipped", []) if v != u["version"]]
         state.history({"at": dt.datetime.now(dt.timezone.utc).isoformat(), "action": "fallback-engine", "from": u["version"], "to": out.get("to"),
                        "ok": True, "detail": "the first start with an engine switched to without a test load failed"})
@@ -2218,7 +2426,13 @@ def update_control(ctx: Context, feed: feedmod.Feed, state: State) -> dict:
     terminal at it (``components/control/active.json``). The running Control is never modified."""
     decision = decide_control(feed, ctx, state)
     result = {"component": "control", "status": decision["status"], "changed": False, "installed_before": decision["installed"]}
+    from strata_control import run_shortcuts
+    controls = control_dir(ctx.components)
     if decision["status"] != "available":
+        active = active_control(ctx.components)
+        if active and active.get("folder"):
+            for note in run_shortcuts.repair(controls, controls / active["folder"], ctx.environ):
+                ctx.say("repair", note, component="control")
         return result
     pkg = next(p for p in feed.control if p.platform == ctx.hardware["platform"])
     root = ctx.components
@@ -2258,6 +2472,8 @@ def update_control(ctx: Context, feed: feedmod.Feed, state: State) -> dict:
         for entry_dir in control_dir(root).iterdir():
             if entry_dir.is_dir() and entry_dir.name not in keep and not folder_use.in_use(entry_dir):      # (never the Control a running server runs from)
                 shutil.rmtree(longpath.long_path(entry_dir), ignore_errors=True)
+        for note in run_shortcuts.repair(controls, final, ctx.environ):
+            ctx.say("repair", note, component="control")
         state.history({"at": (ctx.now or dt.datetime.now(dt.timezone.utc)).isoformat(), "action": "update-control",
                        "from": decision["installed"], "to": pkg.version, "ok": True})
         archive.unlink(missing_ok=True)
@@ -2408,6 +2624,51 @@ def _shape_steps(ctx: Context, feed: feedmod.Feed, engine: bool) -> list:
     return [(shape_engine.component_id(shape), (lambda shape=shape: step(shape))) for shape in shape_engine.installed_shapes(ctx.components)]
 
 
+MOVE_COMPONENT = "model-move"
+
+
+def _move_steps(ctx: Context, engine: bool) -> list:
+    """The step AFTER the engine steps (owner, 2026-12-14: one engine): an installed Qwen4-35B-A3B .strata config that runs on strata-q4-lite and that the route rule now sends to the main `strata` (the engine this update
+    just installed declares what the rule asks for) is moved there once, inside the update's own progress (setup.py --move-to-main: made from the files on the disk, nothing downloaded, the run config written only when
+    it worked).  The list of configs is read when the step runs, after the engine is in.  A PC with nothing to move gets no result row; a move that does not happen (short disk, a conversion that failed) is a row, never a failed update."""
+    if not engine:
+        return []
+
+    def step():
+        from strata_cli import route_move_cmd
+        configs = route_move_cmd.pending_configs()
+        if not configs:
+            return None
+        try:
+            busy = bool(ctx.serving())
+        except Exception:                                  # noqa: BLE001 - not knowing is not a reason to move under a running model
+            busy = True
+        result = {"component": MOVE_COMPONENT, "status": "current", "changed": False, "moved": [], "failed": [], "note": ""}
+        if busy:
+            result.update(status="skipped", note="A model is running, so the move to the faster engine waits: it happens at the next update, or the first time the model is loaded.")
+            return result
+        for path in configs:
+            if ctx.cancel is not None and ctx.cancel.is_set():
+                break
+
+            def on_event(ev: dict, path=path) -> None:
+                text = ev.get("text") or ev.get("step") or ""
+                if text:
+                    ctx.say("move", str(text), component=MOVE_COMPONENT, **({"done": ev["done"], "total": ev["total"]} if ev.get("event") == "progress" else {}))
+            got = route_move_cmd.run_move(path, on_event)
+            if got.get("moved"):
+                result["moved"].append(path.name)
+            elif got.get("failed") or got.get("reason"):
+                result["failed"].append({"config": path.name, "note": got.get("note") or ""})
+        if result["moved"]:
+            result.update(status="moved", changed=True, note="Moved to the faster engine: " + ", ".join(result["moved"]) + ".")
+        if result["failed"]:
+            result["status"] = "moved" if result["moved"] else "not-moved"
+            result["note"] = (result["note"] + " " if result["note"] else "") + " ".join(f["note"] for f in result["failed"] if f["note"])
+        return result
+    return [(MOVE_COMPONENT, step)]
+
+
 def run_update(ctx: Context, *, engine: bool = True, control: bool = True, app: bool = False, want_engine: bool = False) -> dict:
     """`strata update`: the feed once, then the engine, Control and (if asked) the app installer, each reported separately.
     A component that fails does not undo one that succeeded; the exit code is the worst one.
@@ -2422,11 +2683,14 @@ def run_update(ctx: Context, *, engine: bool = True, control: bool = True, app: 
         _model_check(ctx, feed, state, engine=engine, control=control)
         steps = ([("engine", lambda: update_engine(ctx, feed, state))] if engine and qwen_engine_wanted(ctx, want_engine) else []) + \
                 _shape_steps(ctx, feed, engine) + \
+                _move_steps(ctx, engine) + \
                 ([("control", lambda: update_control(ctx, feed, state))] if control else []) + \
                 ([("app", lambda: update_app(ctx, feed))] if app else [])
         for name, step in steps:
             try:
-                results.append(step())
+                row = step()
+                if row is not None:                       # (the move step has nothing to say on a PC with nothing to move)
+                    results.append(row)
             except UpdateError as exc:
                 results.append({"component": name, "status": "failed", "changed": False, "error": str(exc), "exit_code": exc.exit_code,
                                 "installed_before": _installed_before(name, ctx)})

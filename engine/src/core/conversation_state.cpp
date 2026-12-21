@@ -590,7 +590,8 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
                                 const QsaState* draft, std::string& error,
                                 ConversationKvReuse reuse, size_t* reused_bytes,
                                 std::vector<ConversationCheckpoint>* storage,
-                                std::vector<ConversationCheckpoint>* moved) {
+                                std::vector<ConversationCheckpoint>* moved,
+                                const ConversationCheckpoint* live_override) {
     static const bool ptr = std::getenv("STRATA_PARK_TRACE") != nullptr;
     auto now = [] { return std::chrono::steady_clock::now(); };
     auto ms = [](std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) {
@@ -601,11 +602,18 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
     const auto p0 = now();
     size_t estimate = 0;
     if (!conversation_snapshot_capture_bytes(reuse, view, ss, g, draft, estimate, error) || !sync(error)) return false;
+    if (live_override != nullptr) {
+        if (live_override->ids != view.ids || live_override->imgs != view.images ||
+            !conversation_checkpoint_validate(*live_override, ss, g, error)) {
+            if (error.empty()) error = "conversation snapshot: invalid live override checkpoint";
+            return false;
+        }
+    }
     // Build into a new object so a failure cannot publish a partial snapshot.
     SavedConversation captured;
     captured.geometry = geometry_key(g);
     captured.layer_lo = ss.layer_lo; captured.layer_hi = ss.layer_hi;
-    if (storage != nullptr && !storage->empty()) {   // the running state into a dropped checkpoint's vectors
+    if (live_override == nullptr && storage != nullptr && !storage->empty()) {   // the running state into a dropped checkpoint's vectors
         captured.live = std::move(storage->back());
         storage->pop_back();
         captured.live.stage_parts.clear();
@@ -637,7 +645,16 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
     // their replacement would join the copy just launched
     for (auto& k : captured.kv) k.pending.reset();
     bool live_staged = false;
-    const bool live_saved = checkpoint_save(captured.live, ss, g, error, live_staged);
+    bool live_saved = false;
+    if (live_override != nullptr) {
+        conversation_checkpoint_join(live_override->gdn.data());
+        captured.live = *live_override;
+        captured.live.stage_parts.clear();
+        captured.live.pinned = false;
+        live_saved = true;
+    } else {
+        live_saved = checkpoint_save(captured.live, ss, g, error, live_staged);
+    }
     // STRATA_CKPT_ASYNC: the running state lands in live.gdn after the save returns; the image waits for that copy
     // before the vector is freed (an eviction within the copy's ~70 ms), as `pending` does for the K/V.  The join is
     // selective: a no-op once the copy has landed or another checkpoint's is in flight.

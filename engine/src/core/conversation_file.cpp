@@ -173,7 +173,7 @@ public:
     }
     // a session to restore: the name itself is opened, never what a link or reparse point there points to; it must be
     // an ordinary disk file with one name
-    bool open_session(const std::string& path, uint64_t& size) {
+    bool open_session(const std::string& path, uint64_t& size, SessionFileStamp* stamp = nullptr) {
         std::wstring w;
         if (!wide(path, w)) { refused_ = true; error_ = "the path is not valid UTF-8"; return false; }
         h_ = CreateFileW(w.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
@@ -189,6 +189,12 @@ public:
         }
         if (info.nNumberOfLinks != 1) { refused_ = true; error_ = "the file has more than one name (hard link)"; return false; }
         size = (uint64_t(info.nFileSizeHigh) << 32) | info.nFileSizeLow;
+        if (stamp != nullptr) {
+            stamp->dev = (uint64_t) info.dwVolumeSerialNumber;
+            stamp->ino = (uint64_t(info.nFileIndexHigh) << 32) | info.nFileIndexLow;
+            stamp->size = size;
+            stamp->mtime_ns = (int64_t) ((uint64_t(info.ftLastWriteTime.dwHighDateTime) << 32) | info.ftLastWriteTime.dwLowDateTime);
+        }
         return true;
     }
     // a model input: links followed (model folders are often linked)
@@ -355,7 +361,7 @@ public:
     }
     // a session to restore: the name itself is opened, never what a symbolic link there points to; it must be a
     // regular file with one name (no hard link to a file elsewhere).  Checked on the opened descriptor.
-    bool open_session(const std::string& path, uint64_t& size) {
+    bool open_session(const std::string& path, uint64_t& size, SessionFileStamp* stamp = nullptr) {
         fd_ = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);   // NONBLOCK: a FIFO cannot hang
         if (fd_ < 0) {
             refused_ = errno == ELOOP;
@@ -370,6 +376,16 @@ public:
         const int fl = ::fcntl(fd_, F_GETFL);
         if (fl >= 0) ::fcntl(fd_, F_SETFL, fl & ~O_NONBLOCK);
         size = (uint64_t) st.st_size;
+        if (stamp != nullptr) {
+            stamp->dev = (uint64_t) st.st_dev;
+            stamp->ino = (uint64_t) st.st_ino;
+            stamp->size = size;
+#if defined(__APPLE__)
+            stamp->mtime_ns = (int64_t) st.st_mtimespec.tv_sec * 1000000000LL + (int64_t) st.st_mtimespec.tv_nsec;
+#else
+            stamp->mtime_ns = (int64_t) st.st_mtim.tv_sec * 1000000000LL + (int64_t) st.st_mtim.tv_nsec;
+#endif
+        }
         try_direct();
         return true;
     }
@@ -1333,7 +1349,8 @@ bool read_live_identity_impl(const std::string& path, const SessionFileIdentity&
                              const SessionReadLimits& limits) {
     RawFile raw;
     uint64_t size = 0;
-    if (!raw.open_session(path, size)) return false;
+    SessionFileStamp stamp{};
+    if (!raw.open_session(path, size, &stamp)) return false;
     if (size < kHeader + kTrailer) return false;
     const uint64_t max_size = session_read_max_file_bytes(limits);
     if (size > max_size || size > (uint64_t) std::numeric_limits<size_t>::max()) return false;
@@ -1357,9 +1374,45 @@ bool read_live_identity_impl(const std::string& path, const SessionFileIdentity&
     live.imgs = std::move(head.live.imgs);
     live.cvec = head.cvec;
     live.bytes = (size_t) size;
+    live.stamp = stamp;
     return true;
 }
 } // namespace
+
+bool session_file_stat_stamp(const std::string& path, SessionFileStamp& stamp) {
+#ifdef _WIN32
+    std::wstring w;
+    if (!wide(path, w)) return false;
+    HANDLE h = CreateFileW(w.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                           OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    BY_HANDLE_FILE_INFORMATION info{};
+    const BOOL ok = GetFileInformationByHandle(h, &info);
+    CloseHandle(h);
+    if (!ok || (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY))) return false;
+    SessionFileStamp s;
+    s.dev = (uint64_t) info.dwVolumeSerialNumber;
+    s.ino = (uint64_t(info.nFileIndexHigh) << 32) | info.nFileIndexLow;
+    s.size = (uint64_t(info.nFileSizeHigh) << 32) | info.nFileSizeLow;
+    s.mtime_ns = (int64_t) ((uint64_t(info.ftLastWriteTime.dwHighDateTime) << 32) | info.ftLastWriteTime.dwLowDateTime);
+    stamp = s;
+    return true;
+#else
+    struct stat st {};
+    if (::lstat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return false;
+    SessionFileStamp s;
+    s.dev = (uint64_t) st.st_dev;
+    s.ino = (uint64_t) st.st_ino;
+    s.size = (uint64_t) st.st_size;
+#if defined(__APPLE__)
+    s.mtime_ns = (int64_t) st.st_mtimespec.tv_sec * 1000000000LL + (int64_t) st.st_mtimespec.tv_nsec;
+#else
+    s.mtime_ns = (int64_t) st.st_mtim.tv_sec * 1000000000LL + (int64_t) st.st_mtim.tv_nsec;
+#endif
+    stamp = s;
+    return true;
+#endif
+}
 
 bool session_file_read_live_identity(const std::string& path, const SessionFileIdentity& id,
                                      SessionFileLiveIdentity& live, const SessionReadLimits& limits) {

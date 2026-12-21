@@ -947,6 +947,29 @@ int main() {
         struct stat st {};
         check(::stat(link.c_str(), &st) == 0 && (st.st_mode & 0777) == 0600, "the session file is mode 0600");
     }
+    // session_path_key and SessionFileStamp detect file resets / overwrites
+    {
+        check(session_path_key("") == 0, "path key: empty path maps to 0");
+        check(session_path_key("/a/mc-mem-v1.bin") != 0 &&
+              session_path_key("/a/mc-mem-v1.bin") != session_path_key("/a/mc-mem-v2.bin"),
+              "path key: distinct paths yield distinct non-zero keys");
+        const fs::path stamp_file = dir / "stamp.bin";
+        check(session_file_write(stamp_file.string(), original, id, written, error), "stamp: write v1");
+        SessionFileStamp s1{};
+        check(session_file_stat_stamp(stamp_file.string(), s1) && s1.valid(), "stamp: stat v1");
+        SessionFileLiveIdentity front1;
+        check(session_file_read_live_identity(stamp_file.string(), id, front1) && front1.stamp == s1,
+              "stamp: read_live_identity matches stat v1");
+        SavedConversation v2 = original;
+        v2.live.ids.push_back(999);
+        check(session_file_write(stamp_file.string(), v2, id, written, error), "stamp: overwrite v2");
+        SessionFileStamp s2{};
+        check(session_file_stat_stamp(stamp_file.string(), s2) && s2.valid() && s2 != s1,
+              "stamp: overwrite changes stamp (new inode/size/mtime)");
+        SessionFileStamp missing_stamp = s2;
+        check(!session_file_stat_stamp((dir / "does-not-exist.bin").string(), missing_stamp) && missing_stamp == s2,
+              "stamp: missing file returns false without mutating output");
+    }
 #endif
 
     fs::remove_all(dir);

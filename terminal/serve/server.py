@@ -7050,16 +7050,18 @@ class Service:
                         with self.status_lock:
                             st.update(phase="restoring a session", started=time.time(), first_token=None)
                         try:
-                            os.lstat(session["restore"])        # the engine opens it without following a link
+                            st_file = os.lstat(session["restore"])        # the engine opens it without following a link
                         except OSError:
                             raise SessionFileMissing(f"no saved session named {session['restore_name']}") from None
-                        # the engine's live chain still starts with this very file (the same engine process, and for
-                        # a splice the sidecar's count it was checked against): nothing to restore, the ids follow
-                        # from it.  The sidecar is still read again below, inside the turn.
+                        file_stamp = (st_file.st_dev, st_file.st_ino, st_file.st_size, st_file.st_mtime_ns)
+                        # the engine's live chain still starts with this very file (the same engine process, same file
+                        # stamp, and for a splice the sidecar's count it was checked against): nothing to restore, the
+                        # ids follow from it.  The sidecar is still read again below, inside the turn.
                         live_note = self._live_note
                         engine_gen = getattr(self.engine, "gen", None)
                         hit = (live_note is not None and engine_gen is not None
                                and live_note["gen"] == engine_gen and live_note["path"] == session["restore"]
+                               and live_note.get("stamp") == file_stamp
                                and (not session.get("splice")
                                     or live_note["base_tokens"] == session.get("splice_engine_tokens")))
                         try:
@@ -7068,7 +7070,7 @@ class Service:
                             else:
                                 restored = self.engine.session_file("restore", session["restore"])
                                 self._live_note = {"path": session["restore"], "base_tokens": restored["tokens"],
-                                                   "gen": getattr(self.engine, "gen", None)}
+                                                   "gen": getattr(self.engine, "gen", None), "stamp": file_stamp}
                         except SessionRefused as e:
                             # a session that cannot be reused answers 404: the file is gone, or an engine upgrade
                             # changed the config fingerprint and every session saved before it is stale.  The client
@@ -7618,14 +7620,21 @@ class Service:
                             saved = self.engine.session_file("save", session["save"])
                         except SessionRefused as e:
                             # the engine is still in step: the answer stands, the failure rides it.  No sidecar is
-                            # written; an existing sidecar and the restored file's note are left in place.
+                            # written; an existing sidecar and the restored file's note are left in place unless the
+                            # new file already replaced the old one on disk (published=True).
                             session_out["save_error"] = {"kind": e.kind, "reason": str(e)}
                             if e.published:
                                 session_out["save_error"]["published"] = True
+                                self._live_note = None
                         else:
                             session_out["saved"] = saved
+                            try:
+                                st_saved = os.lstat(session["save"])
+                                save_stamp = (st_saved.st_dev, st_saved.st_ino, st_saved.st_size, st_saved.st_mtime_ns)
+                            except OSError:
+                                save_stamp = None
                             self._live_note = {"path": session["save"], "base_tokens": saved["tokens"],
-                                               "gen": getattr(self.engine, "gen", None)}
+                                               "gen": getattr(self.engine, "gen", None), "stamp": save_stamp}
                             if recovery_count:
                                 # the engine state is right (.sess is saved), but this server's submitted ids were
                                 # re-sent mid-generation (reasoning_loop_recovery): a sidecar written from them

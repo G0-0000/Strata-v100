@@ -16839,6 +16839,18 @@ int main(int argc, char** argv) {
         std::vector<int32_t> live;
         std::vector<ImgKey> live_imgs, req_imgs;
         bool live_ok = false;
+        // Active disk session base (SAVE / RESTORE): records the file's path key, exact token length, and stat stamp
+        // so consecutive queries on the same base reuse its exact checkpoint without parking disposable Q&A tails,
+        // and switching away parks at most one clean base copy (normal LRU, pinned=false).
+        struct SessionBase {
+            bool active = false;
+            uint64_t path_key = 0;
+            int64_t tokens = 0;
+            strata::core::SessionFileStamp stamp{};
+        } session_base;
+        auto stamp_matches = [](const strata::core::SessionFileStamp& a, const strata::core::SessionFileStamp& b) {
+            return !a.valid() || !b.valid() || a == b;
+        };
         // #879: a window met non-finite logits: the next request drops every cached state first and reads from token 0
         bool nan_flush = false;
         // #3465: the non-finite logits came in a window that reads the PROMPT's tail (the last few tokens, read through
@@ -17230,6 +17242,9 @@ int main(int argc, char** argv) {
             const strata::core::QsaState* draft_last;     ///< ... with the last stage's image (a split: the drafter's GPU)
             bool with_reuse;                              ///< the retained K/V describes this source (the main session's)
             std::string what;                             ///< the log's words after the token count ("", " from slot 1")
+            const ConvCheckpoint* live_override = nullptr; ///< clean base checkpoint to store as captured.live (nullptr: save device live)
+            uint64_t session_path_key = 0;                ///< non-zero when parking a clean session-file base
+            strata::core::SessionFileStamp session_file_stamp{};
         };
         // Save only on a switch/rewind, not on each continuing request. No graph
         // addresses change: all parked images live in ordinary host vectors.
@@ -17507,7 +17522,7 @@ int main(int argc, char** argv) {
                         storage.push_back(std::move(c));
                     }
                 std::vector<ConvCheckpoint> moved;   // STRATA_PARK_ASYNC: the ones this request drops (view: the rest)
-                if (park_drops && n_st == 0 && src.with_reuse) {   // (the main session's checkpoints only, not an idle slot's)
+                if (park_drops && n_st == 0 && src.with_reuse && src.live_override == nullptr) {   // (the main session's checkpoints only, not an idle slot's)
                     size_t w = 0;
                     for (size_t i = 0; i < checks.size(); ++i) {
                         if (park_drops(static_cast<const ConvCheckpoint&>(checks[i]))) { moved.push_back(std::move(checks[i])); continue; }
@@ -17518,7 +17533,7 @@ int main(int argc, char** argv) {
                 }
                 const bool saved = strata::core::conversation_snapshot_save(image, view, src.session, g, draft0, err,
                         std::move(reuse), &reused_bytes, storage.empty() ? nullptr : &storage,
-                        moved.empty() ? nullptr : &moved);
+                        moved.empty() ? nullptr : &moved, src.live_override);
                 for (ConvCheckpoint& c : storage) ckpt_pool.give(std::move(c));
                 if (!saved) return false;
                 pool_topup();   // what the park took (and what moved out) is allocated again, in the background
@@ -17552,6 +17567,11 @@ int main(int argc, char** argv) {
                                  (long long) o.conversation_cache_min_free_mib, ram_note(mem_after).c_str());
                     return true;
                 }
+                image.session_path_key = src.session_path_key;
+                image.session_file_dev = src.session_file_stamp.dev;
+                image.session_file_ino = src.session_file_stamp.ino;
+                image.session_file_size = src.session_file_stamp.size;
+                image.session_file_mtime_ns = src.session_file_stamp.mtime_ns;
                 const size_t snapshot_bytes = image.bytes();
                 const bool stored = conversations.put(std::move(image), held);
                 std::fprintf(stderr, "strata serve: conversation cache: %s %zu tokens%s in %.1f ms; parked=%zu bytes=%zu evictions=%zu snapshot_bytes=%zu reused_kv_bytes=%zu\n",
@@ -17572,9 +17592,76 @@ int main(int argc, char** argv) {
             }
             return true;
         };
+        auto imgs_below = [&](const std::vector<ImgKey>& all, int64_t L) {
+            std::vector<ImgKey> v;
+            for (const ImgKey& k : all) if (k.start < L) v.push_back(k);
+            return v;
+        };
+        auto install_session_base_checkpoint = [&](ConvCheckpoint&& base_ck) {
+            if (o.prompt_cache <= 0 || base_ck.ids.empty()) return;
+            base_ck.used = ++check_clock;
+            base_ck.pinned = false;
+            base_ck.stage_parts.clear();
+            const size_t base_len = base_ck.ids.size();
+            for (ConvCheckpoint& c : checks) {
+                if (c.ids.size() == base_len) {
+                    c.used = ++check_clock;
+                    return;
+                }
+            }
+            checks.push_back(std::move(base_ck));
+            while ((int) checks.size() > o.prompt_cache) {
+                size_t victim = SIZE_MAX;
+                for (size_t i = 0; i < checks.size(); ++i) {
+                    if (checks[i].ids.size() == base_len) continue;
+                    if (victim == SIZE_MAX || checks[i].used < checks[victim].used) victim = i;
+                }
+                if (victim == SIZE_MAX) break;
+                ckpt_pool.give(std::move(checks[victim]));
+                checks.erase(checks.begin() + (std::ptrdiff_t) victim);
+            }
+        };
+        auto find_session_base_checkpoint = [&]() -> const ConvCheckpoint* {
+            if (!session_base.active || !live_ok || (int64_t) live.size() < session_base.tokens || session_base.tokens <= 0)
+                return nullptr;
+            const size_t want_len = (size_t) session_base.tokens;
+            const std::vector<ImgKey> want_imgs = imgs_below(live_imgs, session_base.tokens);
+            for (const ConvCheckpoint& c : checks) {
+                if (c.ids.size() == want_len && c.imgs == want_imgs &&
+                    std::equal(c.ids.begin(), c.ids.end(), live.begin()))
+                    return &c;
+            }
+            return nullptr;
+        };
         auto park_current_body = [&](size_t held) -> bool {
             if (!conversations.enabled() || !live_ok || live.empty()) return true;
             const size_t n_st = stages.size();
+            if (session_base.active && n_st == 0) {
+                if (const ConvCheckpoint* base_ck = find_session_base_checkpoint()) {
+                    const auto existing = conversations.exact(base_ck->ids, base_ck->imgs, cvec_cached);
+                    if (existing.tokens > 0) {
+                        if (const auto* entry = conversations.find(existing.serial)) {
+                            const strata::core::SessionFileStamp es{
+                                entry->session_file_dev, entry->session_file_ino,
+                                entry->session_file_size, entry->session_file_mtime_ns};
+                            if (entry->session_path_key == session_base.path_key &&
+                                stamp_matches(es, session_base.stamp))
+                                return true;   // clean base is already parked in RAM
+                        }
+                    }
+                    std::vector<ConvCheckpoint> prefix_checks;
+                    for (const ConvCheckpoint& c : checks)
+                        if ((int64_t) c.ids.size() < session_base.tokens) prefix_checks.push_back(c);
+#ifdef STRATA_WITH_LOOP
+                    ParkSource src{base_ck->ids, base_ck->imgs, prefix_checks, cvec_cached, loop_key_cached, ss, {},
+#else
+                    ParkSource src{base_ck->ids, base_ck->imgs, prefix_checks, cvec_cached, ss, {},
+#endif
+                                   !use_mtp ? nullptr : &mtp.kv_state(), nullptr, true,
+                                   " (session base)", base_ck, session_base.path_key, session_base.stamp};
+                    return park_source(src, held);
+                }
+            }
 #ifdef STRATA_WITH_LOOP
             ParkSource src{live, live_imgs, checks, cvec_cached, loop_key_cached, ss, {},
 #else
@@ -17618,11 +17705,6 @@ int main(int argc, char** argv) {
             nan_flush = true;
             if (std::strcmp(what, "prompt") == 0) nf_prompt_windows = true;
             return true;
-        };
-        auto imgs_below = [&](const std::vector<ImgKey>& all, int64_t L) {
-            std::vector<ImgKey> v;
-            for (const ImgKey& k : all) if (k.start < L) v.push_back(k);
-            return v;
         };
         // a checkpoint of the state after `cur[0, L)`; false only when the copy itself failed
         // A layer split's mid-prompt checkpoints: when the last stage reports a chunk, the earlier ones already read
@@ -17794,12 +17876,14 @@ int main(int argc, char** argv) {
                 // the tail checkpoint serves only a branch of the last request: it leaves before a periodic one
                 std::unique_ptr<bool[]> tail_flags(new bool[is_tail.size()]);
                 for (size_t i = 0; i < is_tail.size(); ++i) tail_flags[i] = is_tail[i] != 0;
-                // the pin=N prefix is never the victim (flags only when one is pinned: nothing changes without)
+                // the pin=N prefix and active session base are never the victim (flags only when one is protected)
                 std::unique_ptr<bool[]> pin_flags;
                 for (const ConvCheckpoint& k : checks)
-                    if (k.pinned) {
+                    if (k.pinned || (session_base.active && (int64_t) k.ids.size() == session_base.tokens)) {
                         pin_flags.reset(new bool[checks.size()]);
-                        for (size_t i = 0; i < checks.size(); ++i) pin_flags[i] = checks[i].pinned;
+                        for (size_t i = 0; i < checks.size(); ++i)
+                            pin_flags[i] = checks[i].pinned ||
+                                           (session_base.active && (int64_t) checks[i].ids.size() == session_base.tokens);
                         break;
                     }
                 std::vector<int64_t> lens;
@@ -20958,6 +21042,7 @@ int main(int argc, char** argv) {
         };
         auto release_main_shared_kv = [&]() {
             live_ok = false;
+            session_base = {};
             live.clear();
             live_imgs.clear();
             if (ckpt_pool.on())
@@ -23917,6 +24002,7 @@ int main(int argc, char** argv) {
                 }
                 if (save) {
                     if (!live_ok || live.empty()) { refuse("no complete session to save"); continue; }
+                    const uint64_t path_key = strata::core::session_path_key(path);
                     size_t bytes = 0, kept = 0;
                     double capture_ms = 0;
                     try {
@@ -23966,9 +24052,18 @@ int main(int argc, char** argv) {
                                   " MiB needed, " + ram_note(mem) + ")";
                             return false;
                         };
+                        std::vector<ConvCheckpoint> save_source_checks;
+                        const bool filter_save_checks = std::any_of(checks.begin(), checks.end(), [&](const auto& c) {
+                            return c.ids.size() >= live.size();
+                        });
+                        if (filter_save_checks) {
+                            for (const auto& c : checks)
+                                if (c.ids.size() < live.size()) save_source_checks.push_back(c);
+                        }
+                        const auto& save_checks_ref = filter_save_checks ? save_source_checks : checks;
                         std::vector<ConvCheckpoint> disk_checks;
                         std::string why;
-                        if (!strata::core::session_save_checkpoints(checks, sl, admit, disk_checks, why)) {
+                        if (!strata::core::session_save_checkpoints(save_checks_ref, sl, admit, disk_checks, why)) {
                             refuse(why, strata::core::SessionError::memory);
                             continue;
                         }
@@ -23994,9 +24089,18 @@ int main(int argc, char** argv) {
                         wo.phase = blocking;
                         strata::core::SessionStatus st;
                         if (!strata::core::session_file_write(path, meta, sources, id, bytes, err, wo, &st)) {
+                            if (st.published) {
+                                (void) conversations.drop_session_path(path_key);
+                                if (session_base.active && session_base.path_key == path_key) session_base = {};
+                            }
                             refuse(err, st.error, st.published);
                             continue;
                         }
+                        (void) conversations.drop_session_path(path_key);
+                        strata::core::SessionFileStamp save_stamp{};
+                        (void) strata::core::session_file_stat_stamp(path, save_stamp);
+                        install_session_base_checkpoint(std::move(meta.live));
+                        session_base = {true, path_key, (int64_t) live.size(), save_stamp};
                         if (st.dir_flush_unsupported)
                             std::fprintf(stderr, "strata serve: session saved to %s; this filesystem cannot flush a "
                                                  "folder, so the new name is not flushed\n", path.c_str());
@@ -24009,13 +24113,15 @@ int main(int argc, char** argv) {
                                  path.c_str(), ms(), capture_ms);
                     std::printf("SAVED %zu %zu %.1f\n", live.size(), bytes, ms());
                 } else {
+                    const uint64_t path_key = strata::core::session_path_key(path);
+                    strata::core::SessionFileStamp file_stamp{};
                     strata::core::SavedConversation image;
                     size_t bytes = 0;
                     // A RESTORE names one conversation, and the engine may already hold exactly it in RAM: the live
-                    // session itself, or a conversation parked in the cache.  The file's header and the live state's
-                    // identity answer that (at most one 16 MiB read block of a 631 MiB file); only when neither holds
-                    // it is the payload read.  Anything wrong with them falls through to the full read below, which
-                    // reports it exactly as it does today.
+                    // session itself, an exact base checkpoint under a disposable live tail, or a conversation parked
+                    // in the cache.  The file's header and the live state's identity answer that (at most one 16 MiB
+                    // read block of a 631 MiB file); only when none holds it is the payload read.  File stat stamps
+                    // ensure an externally replaced/reset session file always reads from disk.
                     strata::core::ConversationCache::Match ram_copy;   // the parked entry that holds it (tokens 0: none)
                     size_t take_at = SIZE_MAX;                         // ... its index, once its own copy has validated
                     int64_t restore_tokens = 0;                        // the conversation's length, for the K/V growth
@@ -24049,13 +24155,43 @@ int main(int argc, char** argv) {
                         if (strata::core::session_file_read_live_identity(path, id, live_in_file, limits)) {
                             bytes = live_in_file.bytes;
                             restore_tokens = (int64_t) live_in_file.ids.size();
+                            file_stamp = live_in_file.stamp;
+                            const bool live_stamp_ok = !(session_base.active && session_base.path_key == path_key &&
+                                                         !stamp_matches(session_base.stamp, file_stamp));
                             ram_copy = conversations.exact(live_in_file.ids, live_in_file.imgs, live_in_file.cvec);
-                            const auto source = strata::core::session_restore_source(
-                                live_ok,
+                            if (ram_copy.tokens > 0) {
+                                if (const strata::core::SavedConversation* p = conversations.find(ram_copy.serial)) {
+                                    const strata::core::SessionFileStamp p_stamp{
+                                        p->session_file_dev, p->session_file_ino,
+                                        p->session_file_size, p->session_file_mtime_ns};
+                                    if (p->session_path_key == path_key && !stamp_matches(p_stamp, file_stamp)) {
+                                        (void) conversations.drop_session_path(path_key);
+                                        ram_copy = {};
+                                    }
+                                }
+                            }
+                            const bool live_is_file = live_stamp_ok &&
                                 live == live_in_file.ids && live_imgs == live_in_file.imgs &&
-                                    cvec_cached == live_in_file.cvec,
-                                ram_copy.tokens > 0, nan_flush);
+                                cvec_cached == live_in_file.cvec;
+                            const auto source = strata::core::session_restore_source(
+                                live_ok, live_is_file, ram_copy.tokens > 0, nan_flush);
                             if (source == strata::core::SessionRestoreSource::live) {
+                                // ensure the base checkpoint exists in `checks` so later queries rewind to exact A
+                                if (stages.empty() && o.prompt_cache > 0) {
+                                    bool have_ck = false;
+                                    for (const ConvCheckpoint& c : checks)
+                                        if (c.ids == live && c.imgs == live_imgs) { have_ck = true; break; }
+                                    if (!have_ck) {
+                                        ConvCheckpoint base_ck;
+                                        base_ck.ids = live;
+                                        base_ck.imgs = live_imgs;
+                                        if (cudaDeviceSynchronize() == cudaSuccess && checkpoint_save(base_ck, ss, g)) {
+                                            strata::core::conversation_checkpoint_join(base_ck.gdn.data());
+                                            install_session_base_checkpoint(std::move(base_ck));
+                                        }
+                                    }
+                                }
+                                session_base = {true, path_key, (int64_t) live.size(), file_stamp};
                                 // nothing to move: the live session already is this conversation
                                 std::fprintf(stderr, "strata serve: session restored %zu tokens, %zu checkpoints from %s "
                                              "in %.1f ms (the live session already is this conversation: nothing read, "
@@ -24063,6 +24199,46 @@ int main(int argc, char** argv) {
                                 std::printf("RESTORED %zu %zu %.1f\n", live.size(), bytes, ms());
                                 std::fflush(stdout);
                                 continue;
+                            }
+                            if (!nan_flush && live_stamp_ok && live_ok && stages.empty() &&
+                                cvec_cached == live_in_file.cvec && live.size() > live_in_file.ids.size()) {
+                                ConvCheckpoint* c_match = nullptr;
+                                for (ConvCheckpoint& c : checks) {
+                                    if (c.ids == live_in_file.ids && c.imgs == live_in_file.imgs) {
+                                        c_match = &c;
+                                        break;
+                                    }
+                                }
+                                if (c_match != nullptr &&
+                                    strata::core::conversation_checkpoint_validate(*c_match, ss, g, err)) {
+                                    strata::core::conversation_checkpoint_join(c_match->gdn.data());
+                                    if (cudaDeviceSynchronize() != cudaSuccess || !checkpoint_restore(*c_match, ss, g)) {
+                                        std::fprintf(stderr, "strata serve: session restore %s: in-place base checkpoint "
+                                                             "restore failed: %s\n", path.c_str(), err.c_str());
+                                        std::printf("FATAL restoring the session base checkpoint failed: %s\n",
+                                                    err.empty() ? "checkpoint restore failed" : err.c_str());
+                                        std::fflush(stdout);
+                                        return 1;
+                                    }
+                                    if (use_mtp) mtp.kv_restore((int64_t) c_match->ids.size());
+                                    if (ss.shared_kv) strata::core::shared_kv_truncate(ss, (int64_t) c_match->ids.size(), nullptr);
+                                    live = c_match->ids;
+                                    live_imgs = c_match->imgs;
+                                    c_match->used = ++check_clock;
+                                    const size_t new_len = live.size();
+                                    auto past_base = [&](const ConvCheckpoint& c) { return c.ids.size() > new_len; };
+                                    if (ckpt_pool.on()) ckpt_pool.erase_if(checks, past_base);
+                                    else checks.erase(std::remove_if(checks.begin(), checks.end(), past_base), checks.end());
+                                    conversations.limit_reuse((int64_t) new_len);
+                                    session_base = {true, path_key, (int64_t) new_len, file_stamp};
+                                    std::fprintf(stderr, "strata serve: session restore %s: rewound in place to base "
+                                                         "checkpoint (%zu tokens) in %.1f ms\n",
+                                                 path.c_str(), new_len, ms());
+                                    std::printf("RESTORED %zu %zu %.1f\n", new_len, bytes, ms());
+                                    std::fflush(stdout);
+                                    continue;
+                                }
+                                err.clear();
                             }
                             if (source == strata::core::SessionRestoreSource::parked) {
                                 // validated while it stays parked, so a refusal costs the RAM answer, never the file
@@ -24084,6 +24260,7 @@ int main(int argc, char** argv) {
                                 continue;
                             }
                             restore_tokens = (int64_t) image.live.ids.size();
+                            if (!file_stamp.valid()) (void) strata::core::session_file_stat_stamp(path, file_stamp);
                         }
                     } catch (const std::bad_alloc&) {
                         refuse("not enough RAM to read the session", strata::core::SessionError::memory);
@@ -24110,12 +24287,26 @@ int main(int argc, char** argv) {
                         image = conversations.take(take_at);   // validated above, and nothing changed the cache since
                         from_ram = true;
                     }
-                    // the outgoing live conversation is parked first, as a request that replaced it would park it, so
-                    // it stays reusable: best effort (a refused park never fails a valid restore).  A conversation the
-                    // cache already holds exactly needs no second copy: parking it again would copy the whole K/V and
-                    // could evict another entry.  #879 keeps its flush: with the RAM copies about to go, nothing is
-                    // parked
-                    if (!nan_flush && conversations.exact(live, live_imgs, cvec_cached).tokens == 0 &&
+                    // the outgoing live conversation (or its clean session base) is parked first, best effort.
+                    // A conversation the cache already holds exactly needs no second copy.
+                    bool already_parked = false;
+                    if (session_base.active) {
+                        if (const ConvCheckpoint* base_ck = find_session_base_checkpoint()) {
+                            const auto ex = conversations.exact(base_ck->ids, base_ck->imgs, cvec_cached);
+                            if (ex.tokens > 0) {
+                                if (const auto* entry = conversations.find(ex.serial)) {
+                                    const strata::core::SessionFileStamp es{
+                                        entry->session_file_dev, entry->session_file_ino,
+                                        entry->session_file_size, entry->session_file_mtime_ns};
+                                    already_parked = entry->session_path_key == session_base.path_key &&
+                                                     stamp_matches(es, session_base.stamp);
+                                }
+                            }
+                        }
+                    } else {
+                        already_parked = conversations.exact(live, live_imgs, cvec_cached).tokens > 0;
+                    }
+                    if (!nan_flush && !already_parked &&
                         !park_current(from_ram ? image.bytes() : 0)) {
                         std::fprintf(stderr, "strata serve: session restore: the outgoing conversation was not parked "
                                              "(%s)\n", err.empty() ? "refused" : err.c_str());
@@ -24123,6 +24314,7 @@ int main(int argc, char** argv) {
                     }
                     conversations.take_reuse();   // retained K/V described the outgoing session
                     live_ok = false;
+                    session_base = {};
                     if (ss.shared_kv && ss.shared_kv->arena && !image.live.ids.empty()) {
                         strata::core::shared_kv_truncate(ss, 0, nullptr);
                         for (size_t i = 0; i < stages.size(); ++i)
@@ -24152,10 +24344,11 @@ int main(int argc, char** argv) {
                         std::fprintf(stderr, "strata serve: session restore %s: answered from the conversation cache held "
                                              "in RAM (its header and tokens are the file's; the payload was not read)\n",
                                      path.c_str());
-                    live = std::move(image.live.ids);
-                    live_imgs = std::move(image.live.imgs);
+                    live = image.live.ids;
+                    live_imgs = image.live.imgs;
                     checks = std::move(image.checkpoints);
                     for (const ConvCheckpoint& c : checks) check_clock = std::max(check_clock, c.used);
+                    install_session_base_checkpoint(std::move(image.live));
                     cvec_cached = image.cvec;
 #ifdef STRATA_WITH_LOOP
                     loop_key_cached = image.loop_key;
@@ -24168,6 +24361,15 @@ int main(int argc, char** argv) {
                                              "replaces the live one; dropped %zu parked conversation%s\n", n_parked,
                                      n_parked == 1 ? "" : "s");
                     }
+                    if (!from_ram) (void) conversations.drop_session_path(path_key);
+                    if (std::getenv("STRATA_SNAPSHOT_FULL_CAPTURE") == nullptr && stages.empty() && !image.kv.empty()) {
+#ifdef STRATA_WITH_LOOP
+                        conversations.retain(std::move(image.kv), int64_t(live.size()), {}, live, loop_key_cached);
+#else
+                        conversations.retain(std::move(image.kv), int64_t(live.size()), {}, live);
+#endif
+                    }
+                    session_base = {true, path_key, (int64_t) live.size(), file_stamp};
                     std::fprintf(stderr, "strata serve: session restored %zu tokens, %zu checkpoints, %zu bytes from %s "
                                  "in %.1f ms (read+check %.1f ms)\n", live.size(), checks.size(), bytes, path.c_str(),
                                  ms(), read_ms);
@@ -24695,6 +24897,7 @@ int main(int argc, char** argv) {
                 }
                 const size_t n_checks = checks.size();
                 live_ok = false;
+                session_base = {};
                 checks.clear();
                 tail_ckpt_len = -1;
                 const size_t n_parked = conversations.clear() + spill_clear();   // (the SSD tier's and the writer's too)
@@ -25275,6 +25478,17 @@ int main(int argc, char** argv) {
                 resume == req_pin && live_ok)
                 for (const ConvCheckpoint& c : checks)
                     if ((int64_t) c.ids.size() == resume && c.pinned) pin_sibling = true;
+            const bool session_sibling =
+                session_base.active && !from_live && !incoming && !borrow && slot_source < 0 && lent_slot < 0 &&
+                live_ok && want_cvec == cvec_cached &&
+#ifdef STRATA_WITH_LOOP
+                want_loop_key == loop_key_cached &&
+#endif
+                resume == session_base.tokens && find_session_base_checkpoint() != nullptr;
+            if (session_sibling)
+                std::fprintf(stderr, "strata serve: conversation cache: session-file branch not parked (%lld "
+                                     "tokens past the base at %lld)\n", (long long) ((int64_t) live.size() - resume),
+                             (long long) resume);
             // The live branch past this request's resume point is only the reply this prompt replaces: the request resumes from
             // the live branch's own turn checkpoint and opens the same assistant turn there again (an OpenAI-style client's
             // next turn sends the reply back without its reasoning; an edited reply; a regenerate).  That branch is not parked:
@@ -25282,7 +25496,7 @@ int main(int argc, char** argv) {
             // this request's path that the next park drops as superseded (reply_branch.hpp).  A real switch (another
             // conversation, a parked one coming back, a batch slot, a borrow, another cvec) parks as before.
             bool reply_replaced = false;
-            if (!from_live && !incoming && !borrow && slot_source < 0 && lent_slot < 0 && live_ok && !pin_sibling &&
+            if (!from_live && !incoming && !borrow && slot_source < 0 && lent_slot < 0 && live_ok && !pin_sibling && !session_sibling &&
 #ifdef STRATA_WITH_LOOP
                 want_cvec == cvec_cached && want_loop_key == loop_key_cached && resume > 0) {
 #else
@@ -25305,14 +25519,14 @@ int main(int argc, char** argv) {
             // this conversation wrote last), so a conversation that advanced fewer than N tokens since then keeps it:
             // it still holds this conversation's prefix, and re-parking writes the whole snapshot only for the next
             // turn to drop it again.  0 (the default) parks every turn, as before.
-            const size_t park_held = !pin_sibling && o.conversation_cache_park_gain > 0
+            const size_t park_held = !pin_sibling && !session_sibling && o.conversation_cache_park_gain > 0
 #ifdef STRATA_WITH_LOOP
                                          ? conversations.parked_prefix_tokens(live, live_imgs, checks, cvec_cached, loop_key_cached)
 #else
                                          ? conversations.parked_prefix_tokens(live, live_imgs, checks, cvec_cached)
 #endif
                                          : 0;
-            const bool park_worth = !pin_sibling && (o.conversation_cache_park_gain <= 0 || park_held == 0 ||
+            const bool park_worth = !pin_sibling && !session_sibling && (o.conversation_cache_park_gain <= 0 || park_held == 0 ||
                                     (int64_t) live.size() >= (int64_t) park_held + o.conversation_cache_park_gain);
             // --conversation-cache-rewind-keep N: the request resumes this conversation and at most N of its live
             // tokens are past the resume point.  Those are the client's stripped answer; a park copies the whole K/V
@@ -25341,7 +25555,7 @@ int main(int argc, char** argv) {
                     }
                 }
             }
-            const bool keep_branch = pin_sibling || rewind_skip || slot_holds_live;
+            const bool keep_branch = pin_sibling || session_sibling || rewind_skip || slot_holds_live;
             if (rewind_skip)
                 std::fprintf(stderr,
                              "strata serve: conversation cache: park not needed (the rewind keeps %lld of %lld tokens "
@@ -25376,7 +25590,7 @@ int main(int argc, char** argv) {
             const size_t swap_block_bytes = strata::core::conversation_cache_swap_block_bytes(o.conversation_cache_swap_block_mib);
             if (swap_block_bytes != 0 && incoming && !from_ssd && taken.live &&
                 taken.tokens == (int64_t) incoming->live.ids.size() &&
-                !borrow && !keep_branch && !reply_replaced && park_worth && live_ok && !live.empty() &&
+                !borrow && !keep_branch && !reply_replaced && park_worth && live_ok && !live.empty() && !session_base.active &&
 #ifdef STRATA_WITH_LOOP
                 conversations.wants((int64_t) live.size()) && !conversations.has_reusable_kv_for(live) &&
                 !conversations.has_reuse_for(live, loop_key_cached) &&
@@ -25798,12 +26012,21 @@ int main(int argc, char** argv) {
             if (want_cvec != cvec_cached) {
 #endif
                 live_ok = false;
+                session_base = {};
                 checks.clear();
                 cvec_cached = want_cvec;
 #ifdef STRATA_WITH_LOOP
                 loop_key_cached = want_loop_key;
 #endif
             }
+            const bool keep_session_base =
+                session_base.active && !incoming && !borrow && slot_source < 0 &&
+                want_cvec == cvec_cached &&
+#ifdef STRATA_WITH_LOOP
+                want_loop_key == loop_key_cached &&
+#endif
+                resume >= session_base.tokens && req_ckpt;
+            if (!keep_session_base) session_base = {};
             if (strata::kernels::cvec().loaded()) strata::kernels::cvec_set_enabled(want_cvec);
             // this request rewrites every cell from `resume` on, so a checkpoint past it (or not on this prompt's
             // path) no longer has its cells; the ones kept are prefixes of both the old tokens and the new
@@ -31193,6 +31416,8 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata serve: cancelled request keeps its conversation: %lld tokens live\n",
                              (long long) pp_reached);
             }
+            if (!live_ok || nf_hit || (session_base.active && (int64_t) live.size() < session_base.tokens))
+                session_base = {};
             if (nib::config().recheck && nib::any_on() && !cancelled) {
                 // STRATA_EXPERT_NIBBLE_RECHECK=1 (debug): every converted slot's hash again on its own device, against the
                 // hash recorded at load - a path that wrote a slot after the seal is found here

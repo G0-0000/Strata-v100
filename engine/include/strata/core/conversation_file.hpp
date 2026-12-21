@@ -15,6 +15,7 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -245,6 +246,26 @@ bool session_file_read(const std::string& path, const SessionFileIdentity& id, S
                        size_t& bytes, std::string& error, const SessionReadLimits& limits = {},
                        SessionStatus* status = nullptr);
 
+// File metadata stamp used to detect resets, overwrites, or external replacements of a session file.
+struct SessionFileStamp {
+    uint64_t dev = 0;
+    uint64_t ino = 0;
+    uint64_t size = 0;
+    int64_t mtime_ns = 0;
+    bool valid() const { return ino != 0 || size != 0 || mtime_ns != 0; }
+    bool operator==(const SessionFileStamp&) const = default;
+};
+// Non-zero 64-bit FNV-1a key for non-empty path (0 for empty).
+inline uint64_t session_path_key(std::string_view path) {
+    if (path.empty()) return 0;
+    uint64_t h = 14695981039346656037ull;
+    for (unsigned char c : path) { h ^= c; h *= 1099511628211ull; }
+    return h ? h : 1;
+}
+// Stat a regular session file without following symbolic links / reparse points.
+// Returns false on error without modifying `stamp`.
+bool session_file_stat_stamp(const std::string& path, SessionFileStamp& stamp);
+
 // The part of a session file a RESTORE needs before it can tell where to restore from: the live state's identity (its
 // tokens, its images, its steering flag) and the file's own size.  The payload - the running-state arrays, the deepest
 // checkpoint and every K/V byte (631 MiB at 27.8k tokens) - is not read: at most one 16 MiB read block (the ids
@@ -254,6 +275,7 @@ struct SessionFileLiveIdentity {
     std::vector<ConversationImageKey> imgs;
     bool cvec = true;
     size_t bytes = 0;   // the file's whole size (header, payload, trailer): what RESTORED answers with
+    SessionFileStamp stamp{};
 };
 
 // The header, identity and size checks session_file_read makes (a regular file with one name, no link; magic,

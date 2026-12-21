@@ -1791,5 +1791,44 @@ int main() {
         check(conversation_checkpoints_prefixing(checks, live, true).empty(),
               "#2518: an image prompt carries no checkpoints (its tokens do not match again)");
     }
+    // Session-file single-copy invariant and drop_session_path() (reset/overwrite purge).
+    {
+        ConversationCache cache(1 << 22, 4);
+        auto make_entry = [](std::initializer_list<int32_t> ids, uint64_t path_key, uint64_t ino) {
+            SavedConversation s;
+            s.live.ids = ids;
+            s.live.gdn.resize(4096, 1);
+            s.cvec = true;
+            s.session_path_key = path_key;
+            s.session_file_ino = ino;
+            s.session_file_size = ids.size() * 10;
+            s.session_file_mtime_ns = (int64_t) ino * 1000;
+            return s;
+        };
+        const uint64_t kA = 0xaaaa1111ull, kB = 0xbbbb2222ull;
+        check(cache.put(make_entry({1, 2, 3}, kA, 10)), "session: park base A v1");
+        check(cache.put(make_entry({9, 8, 7}, kB, 20)), "session: park base B");
+        check(cache.put(make_entry({50, 51}, 0, 0)), "session: park ordinary");
+        check(cache.size() == 3, "session: three distinct entries parked");
+        // Replacing base A with a new version for the same path_key keeps only 1 copy of A.
+        check(cache.put(make_entry({1, 2, 4, 5}, kA, 11)), "session: park base A v2 replaces v1");
+        check(cache.size() == 3, "session: still 3 entries after replacing A");
+        check(cache.exact(std::vector<int32_t>{1, 2, 3}, {}, true).tokens == 0, "session: old A v1 is gone");
+        check(cache.exact(std::vector<int32_t>{1, 2, 4, 5}, {}, true).tokens == 4, "session: new A v2 is present");
+        // Session base is NOT pinned: normal LRU eviction still applies.
+        check(!cache.find(cache.exact(std::vector<int32_t>{1, 2, 4, 5}, {}, true).serial)->pinned(),
+              "session: parked session base is not pinned");
+        // drop_session_path respects guard() and does not bump evictions().
+        const uint64_t b_serial = cache.exact(std::vector<int32_t>{9, 8, 7}, {}, true).serial;
+        cache.guard(b_serial);
+        check(cache.drop_session_path(kB) == 0 && cache.size() == 3, "session: guarded entry is not dropped");
+        cache.unguard();
+        check(cache.drop_session_path(kA) == 1 && cache.size() == 2 && cache.evictions() == 0,
+              "session: drop_session_path removes A without bumping evictions");
+        check(cache.drop_session_path(0) == 0 && cache.size() == 2,
+              "session: drop_session_path(0) never touches ordinary entries");
+        check(cache.exact(std::vector<int32_t>{50, 51}, {}, true).tokens == 2, "session: ordinary entry remains");
+        check(cache.drop_session_path(kB) == 1 && cache.size() == 1, "session: unguarded B is dropped");
+    }
     std::printf("conversation_cache_test: %d checks passed\n", checks);
 }

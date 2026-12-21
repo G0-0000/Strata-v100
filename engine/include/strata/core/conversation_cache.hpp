@@ -232,6 +232,13 @@ struct SavedConversation {
     std::shared_ptr<void> pending;
     // STRATA_CKPT_ASYNC: the same for the background copy that fills `live.gdn` (the park's running state)
     std::shared_ptr<void> live_pending;
+    // Non-zero when this parked image is the clean base of a disk session file (RESTORE/SAVE).
+    // Normal LRU evicts it (pinned() remains false); at most one entry per session_path_key is kept.
+    uint64_t session_path_key = 0;
+    uint64_t session_file_dev = 0;
+    uint64_t session_file_ino = 0;
+    uint64_t session_file_size = 0;
+    int64_t session_file_mtime_ns = 0;
 
     /// Holds a pinned shared prefix (see ConversationCheckpoint::pinned): the parked-conversation budget keeps it.
     bool pinned() const {
@@ -754,6 +761,21 @@ public:
         return longest;
     }
 
+    // Drop every unguarded parked entry associated with `path_key` (e.g. when a session file is overwritten/reset).
+    // Does not call the spill sink or bump evictions(). Returns how many entries were dropped.
+    size_t drop_session_path(uint64_t path_key) {
+        if (path_key == 0) return 0;
+        size_t dropped = 0;
+        for (size_t i = 0; i < entries_.size();) {
+            if (!is_guarded(i) && entries_[i].session_path_key == path_key) {
+                bytes_ -= entries_[i].bytes();
+                erase(i);
+                ++dropped;
+            } else ++i;
+        }
+        return dropped;
+    }
+
     bool put(SavedConversation&& image, size_t held = 0) {
         const size_t n = image.bytes();
         if (!fits_budget(n, held)) return false;
@@ -762,6 +784,7 @@ public:
 #else
         drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.cvec);
 #endif
+        if (image.session_path_key != 0) drop_session_path(image.session_path_key);
         if (!make_room(n, held)) return false;
         serials_.push_back(next_serial_);
         try { entries_.push_back(std::move(image)); }

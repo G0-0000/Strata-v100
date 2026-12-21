@@ -227,11 +227,14 @@ bool conversation_snapshot_capture_bytes(const ConversationKvReuse& reuse, const
 // copies go into (their pages are in: no fresh pages to fault); the ones not used are left in it.
 // `moved` (optional): checkpoints the caller drops after this, moved into the image after the copies of the view's
 // (the image holds the same checkpoints as with all of them in the view; nothing is copied for these)
+// `live_override` (optional): reuse an existing host checkpoint (matching view.ids/view.images) as captured.live
+// instead of capturing the live running state from the device (used to park a clean session base behind a Q&A tail).
 bool conversation_snapshot_save(SavedConversation& image, const ConversationView& view, const SessionState& session,
                                 const ModelGeometry& g, const QsaState* draft, std::string& error,
                                 ConversationKvReuse reuse = {}, size_t* reused_bytes = nullptr,
                                 std::vector<ConversationCheckpoint>* storage = nullptr,
-                                std::vector<ConversationCheckpoint>* moved = nullptr);
+                                std::vector<ConversationCheckpoint>* moved = nullptr,
+                                const ConversationCheckpoint* live_override = nullptr);
 bool conversation_snapshot_validate(const SavedConversation& image, const SessionState& session,
                                     const ModelGeometry& g, const QsaState* draft, std::string& error);
 ConversationRestore conversation_snapshot_restore(const SavedConversation& image, SessionState& session,

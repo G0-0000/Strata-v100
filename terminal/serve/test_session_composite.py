@@ -651,8 +651,10 @@ class Composite(unittest.TestCase):
         self.assertEqual(self.engine.commands, ["RESTORE", "GEN", "SAVE"])
         self.assertEqual(self.sidecar(name).read_bytes(), before)
         self.assertGreater(self.engine.live, count)
+        st = Path(self.dir.name, name).lstat()
         self.assertEqual(self.svc._live_note, {"path": str(Path(self.dir.name, name)),
-                                               "base_tokens": count, "gen": self.engine.gen})
+                                               "base_tokens": count, "gen": self.engine.gen,
+                                               "stamp": (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)})
         self.engine.save_refusal = None
         self.engine.commands = []
         s, second = self.post("/v1/chat/completions", body)
@@ -802,6 +804,59 @@ class Composite(unittest.TestCase):
                 self.assertEqual(s, 400, (word, b))
                 self.assertIn(word, b["error"]["message"])
                 self.assertEqual(b["error"]["param"], "strata_session")
+
+    def test_t14_live_note_invalidated_on_external_replace_and_delete(self):
+        path = self.sess("t14.sess")
+        self.engine.restore_tokens = 12
+        s, b = self.post("/v1/chat/completions", {"model": "m",
+                                                  "messages": [{"role": "user", "content": "hi"}],
+                                                  "strata_session": {"restore": "t14.sess"}})
+        self.assertEqual(s, 200, b)
+        self.assertEqual(self.engine.commands, ["RESTORE", "GEN"])
+        # Same file on disk: _live_note skips RESTORE.
+        self.engine.commands = []
+        s, b = self.post("/v1/chat/completions", {"model": "m",
+                                                  "messages": [{"role": "user", "content": "again"}],
+                                                  "strata_session": {"restore": "t14.sess"}})
+        self.assertEqual(s, 200, b)
+        self.assertEqual(self.engine.commands, ["GEN"])
+        self.assertTrue(b["session"]["restored"].get("skipped"))
+        # External replacement (different size/mtime/inode): _live_note must NOT skip RESTORE.
+        path.write_bytes(b"sess-replaced-longer")
+        self.engine.commands = []
+        s, b = self.post("/v1/chat/completions", {"model": "m",
+                                                  "messages": [{"role": "user", "content": "after replace"}],
+                                                  "strata_session": {"restore": "t14.sess"}})
+        self.assertEqual(s, 200, b)
+        self.assertEqual(self.engine.commands, ["RESTORE", "GEN"])
+        # Deleting the file returns 404 even when _live_note cached it.
+        path.unlink()
+        self.engine.commands = []
+        s, b = self.post("/v1/chat/completions", {"model": "m",
+                                                  "messages": [{"role": "user", "content": "after delete"}],
+                                                  "strata_session": {"restore": "t14.sess"}})
+        self.assertEqual(s, 404, b)
+        self.assertEqual(self.engine.commands, [])
+
+    def test_t14_save_refused_with_published_clears_live_note(self):
+        self.sess("t14pub.sess")
+        self.engine.restore_tokens = 12
+        s, b = self.post("/v1/chat/completions", {"model": "m",
+                                                  "messages": [{"role": "user", "content": "seed"}],
+                                                  "strata_session": {"restore": "t14pub.sess"}})
+        self.assertEqual(s, 200, b)
+        self.assertIsNotNone(self.svc._live_note)
+        # Simulate save failure after atomic rename already replaced the file on disk (published=True).
+        def fail_published(action, p):
+            self.engine.commands.append(action.upper())
+            raise SessionRefused("io", "dir fsync failed", published=True)
+        with mock.patch.object(self.engine, "session_file", side_effect=fail_published):
+            s, b = self.post("/v1/chat/completions", {"model": "m",
+                                                      "messages": [{"role": "user", "content": "save"}],
+                                                      "strata_session": {"save": "t14pub.sess"}})
+        self.assertEqual(s, 200, b)
+        self.assertTrue(b["session"]["save_error"]["published"])
+        self.assertIsNone(self.svc._live_note)
 
 
 if __name__ == "__main__":

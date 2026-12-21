@@ -8,6 +8,7 @@
 #include <array>
 #include <charconv>
 #include <cstddef>
+#include <cstdio>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -379,6 +380,8 @@ public:
     size_t resident_bytes() const { return bytes() + pool_idle_bytes(); }
     size_t size() const { return entries_.size(); }
     size_t evictions() const { return evictions_; }
+    /// Evictions of an older pinned conversation (drop_oldest's last resort; newest pin stays).
+    size_t pinned_evictions() const { return pinned_evictions_; }
     // the longest parked conversation, in tokens (--kv-grow keeps the K/V that long while it could be restored)
     int64_t longest_tokens() const {
         int64_t n = 0;
@@ -582,19 +585,20 @@ public:
     // with take() but still alive during the exchange; count it against RAM too.
     bool make_room(size_t incoming, size_t held = 0) {
         if (!fits_budget(incoming, held)) return false;
-        auto stays = [&](size_t i) { return protected_entry(i); };
+        const size_t keep_pin = newest_pinned_index();
+        auto stays = [&](size_t i) { return hard_protected(i, keep_pin); };
         if (guarded_ != 0 && index_of(guarded_) != SIZE_MAX) {
-            // with everything else gone, would it fit beside the entries that stay (the guarded donor and any pinned
-            // shared prefix)?  If not, evict nothing
+            // with everything else gone, would it fit beside the entries that stay (the guarded donor and the newest
+            // pinned shared prefix)?  If not, evict nothing
             size_t kept = 0, kept_bytes = 0;
             for (size_t i = 0; i < entries_.size(); ++i)
                 if (stays(i)) { ++kept; kept_bytes += entries_[i].bytes(); }
             if (kept >= slots_ || kept_bytes > budget_ - held - incoming) { guard_blocked_ = true; return false; }
         }
         {
-            // #5697: decide before anything goes.  With every entry that may go gone, would the image fit beside the
-            // ones that stay (a pinned shared prefix)?  If not, the park is refused with the cache as it was: before,
-            // the loop below evicted every other conversation (and the retained K/V) and then refused anyway.
+            // #5697: decide before anything goes.  With every entry that may go gone (including older leaked pins),
+            // would the image fit beside the ones that stay (the newest pinned shared prefix)?  If not, the park is
+            // refused with the cache as it was.
             size_t kept = 0, kept_bytes = 0;
             for (size_t i = 0; i < entries_.size(); ++i)
                 if (stays(i)) { ++kept; kept_bytes += entries_[i].bytes(); }
@@ -630,15 +634,19 @@ public:
     size_t oldest_evictable_bytes() const {
         for (size_t i = 0; i < entries_.size(); ++i)
             if (!protected_entry(i)) return entries_[i].bytes();
+        const size_t keep_pin = newest_pinned_index();
+        for (size_t i = 0; i < entries_.size(); ++i)
+            if (!hard_protected(i, keep_pin)) return entries_[i].bytes();
         return 0;
     }
     /// #2253 (PR by alanthinker, from Arthur031221's #1394): what evict_oldest() could give back in all - every parked entry
-    /// that may go (the same rule as oldest_evictable_bytes: no pinned shared prefix, not the guarded donor).  The RAM gate
+    /// that may go (excluding the guarded donor and the newest pinned shared prefix).  The RAM gate
     /// evicts nothing when even all of it would leave the park short.
     size_t evictable_bytes() const {
+        const size_t keep_pin = newest_pinned_index();
         size_t n = 0;
         for (size_t i = 0; i < entries_.size(); ++i)
-            if (!protected_entry(i)) n += entries_[i].bytes();
+            if (!hard_protected(i, keep_pin)) n += entries_[i].bytes();
         return n;
     }
 
@@ -874,10 +882,30 @@ private:
         const size_t total = bytes() + pool_->idle_bytes();
         if (incoming_and_held > budget_ || total > budget_ - incoming_and_held) pool_->shrink(total - (budget_ - std::min(budget_, incoming_and_held)));
     }
+    size_t newest_pinned_index() const {
+        for (size_t i = entries_.size(); i-- > 0;)
+            if (entries_[i].pinned()) return i;
+        return SIZE_MAX;
+    }
+    bool hard_protected(size_t i, size_t keep_pin) const {
+        return is_guarded(i) || i == keep_pin;
+    }
     // evict_oldest() without handing the memory back
     bool drop_oldest() {
         for (size_t i = 0; i < entries_.size(); ++i) {
             if (protected_entry(i)) continue;
+            evict_entry(i);
+            return true;
+        }
+        // Last resort (leaked pins): evict the oldest pinned conversation while keeping
+        // the most recently parked pinned conversation and any guarded donor.
+        const size_t keep_pin = newest_pinned_index();
+        for (size_t i = 0; i < entries_.size(); ++i) {
+            if (!entries_[i].pinned() || hard_protected(i, keep_pin)) continue;
+            ++pinned_evictions_;
+            std::fprintf(stderr, "strata serve: conversation cache: evicting an older pinned conversation (%zu tokens) "
+                                 "to make room; pinned_evictions=%zu\n",
+                         entries_[i].live.ids.size(), pinned_evictions_);
             evict_entry(i);
             return true;
         }
@@ -894,7 +922,7 @@ private:
         entries_.erase(entries_.begin() + (std::ptrdiff_t) index);
         serials_.erase(serials_.begin() + (std::ptrdiff_t) index);
     }
-    size_t budget_ = 0, slots_ = 0, bytes_ = 0, evictions_ = 0, superseded_ = 0, borrowed_ = 0;
+    size_t budget_ = 0, slots_ = 0, bytes_ = 0, evictions_ = 0, superseded_ = 0, borrowed_ = 0, pinned_evictions_ = 0;
     int64_t min_tokens_ = 0;   // --conversation-cache-min-tokens: 0 parks every conversation, whatever its size
     std::deque<SavedConversation> entries_; // least recently active first
     std::deque<uint64_t> serials_;          // entries_[i]'s identity, never reused

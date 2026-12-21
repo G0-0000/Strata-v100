@@ -1830,5 +1830,66 @@ int main() {
         check(cache.exact(std::vector<int32_t>{50, 51}, {}, true).tokens == 2, "session: ordinary entry remains");
         check(cache.drop_session_path(kB) == 1 && cache.size() == 1, "session: unguarded B is dropped");
     }
+    // Leaked pins fallback eviction (PR #128 port): older abandoned pinned entries yield while newest pin & guarded donor stay.
+    {
+        auto make_pinned = [](std::initializer_list<int32_t> live, std::initializer_list<int32_t> ck) {
+            SavedConversation s = image(live, true);
+            ConversationCheckpoint cp;
+            cp.ids = ck;
+            cp.gdn.resize(64, 3);
+            cp.pinned = true;
+            s.checkpoints.push_back(std::move(cp));
+            return s;
+        };
+        const size_t each = make_pinned({1, 2, 3}, {1, 2}).bytes();
+        // 1. Single pinned entry stays protected.
+        {
+            ConversationCache single(each * 8, 3);
+            check(single.put(make_pinned({1, 2, 3}, {1, 2})), "leaked-pin: single pin parks");
+            check(!single.evict_oldest() && single.size() == 1 && single.pinned_evictions() == 0,
+                  "leaked-pin: single pinned conversation is never evicted");
+        }
+        // 2-4. Three pinned entries in a 3-slot cache: oldest yields, ordinary goes next, newest pin survives.
+        {
+            ConversationCache cache(each * 64, 3);
+            check(cache.put(make_pinned({1, 2, 3}, {1, 2})), "leaked-pin: pin #1 parks");
+            check(cache.put(make_pinned({4, 5, 6}, {4, 5})), "leaked-pin: pin #2 parks");
+            check(cache.put(make_pinned({7, 8, 9}, {7, 8})), "leaked-pin: pin #3 parks");
+            check(cache.put(image({10, 11, 12})), "leaked-pin: ordinary park succeeds when only pins exist");
+            check(cache.exact(std::vector<int32_t>{1, 2, 3}, {}, true).tokens == 0 &&
+                  cache.exact(std::vector<int32_t>{4, 5, 6}, {}, true).tokens == 3 &&
+                  cache.exact(std::vector<int32_t>{7, 8, 9}, {}, true).tokens == 3 &&
+                  cache.pinned_evictions() == 1,
+                  "leaked-pin: oldest pinned entry evicted first");
+            check(cache.put(image({13, 14, 15})), "leaked-pin: next ordinary park succeeds");
+            check(cache.exact(std::vector<int32_t>{10, 11, 12}, {}, true).tokens == 0 &&
+                  cache.exact(std::vector<int32_t>{4, 5, 6}, {}, true).tokens == 3 &&
+                  cache.pinned_evictions() == 1,
+                  "leaked-pin: unpinned entry goes before remaining pins");
+            check(cache.put(image({16, 17, 18})) && cache.put(image({19, 20, 21})),
+                  "leaked-pin: repeated pressure keeps parking");
+            check(cache.exact(std::vector<int32_t>{7, 8, 9}, {}, true).tokens == 3,
+                  "leaked-pin: newest pinned conversation survives");
+            while (cache.evict_oldest()) {}
+            check(cache.size() == 1 && cache.exact(std::vector<int32_t>{7, 8, 9}, {}, true).tokens == 3,
+                  "leaked-pin: evict_oldest stops at newest pinned conversation");
+        }
+        // 5. Guarded oldest pinned entry is never evicted.
+        {
+            ConversationCache cache(each * 64, 3);
+            check(cache.put(make_pinned({1, 2, 3}, {1, 2})), "leaked-pin guard: pin #1 parks");
+            const uint64_t g_serial = cache.exact(std::vector<int32_t>{1, 2, 3}, {}, true).serial;
+            check(cache.put(make_pinned({4, 5, 6}, {4, 5})), "leaked-pin guard: pin #2 parks");
+            check(cache.put(make_pinned({7, 8, 9}, {7, 8})), "leaked-pin guard: pin #3 parks");
+            cache.guard(g_serial);
+            check(cache.put(image({10, 11, 12})), "leaked-pin guard: ordinary park evicts unguarded older pin #2");
+            check(cache.find(g_serial) != nullptr &&
+                  cache.exact(std::vector<int32_t>{4, 5, 6}, {}, true).tokens == 0 &&
+                  cache.exact(std::vector<int32_t>{7, 8, 9}, {}, true).tokens == 3 &&
+                  cache.pinned_evictions() == 1,
+                  "leaked-pin guard: guarded oldest pin and newest pin both survive");
+            cache.unguard();
+        }
+    }
     std::printf("conversation_cache_test: %d checks passed\n", checks);
 }

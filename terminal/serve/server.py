@@ -2972,6 +2972,9 @@ class StrataEngine:
                 raise ValueError("prefill_only is a text prompt and max_new 0")
             head = "GEN 0 prefill=1"
         line = f"{head} {','.join(str(int(t)) for t in ids)}\n"   # (a bad id stays the request's own ValueError)
+        deadline = getattr(cancel, "_strata_queue_deadline", None)
+        if deadline is not None and time.monotonic() >= deadline:    # as generate_batched: refuse before the prompt is sent
+            raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
         try:
             self.proc.stdin.write(line)
             self.proc.stdin.flush()
@@ -2979,6 +2982,8 @@ class StrataEngine:
             if getattr(self, "closing", False):         # #6055: or close() closed it (a write then raises ValueError)
                 raise EngineClosing("this instance is draining; retry against the next instance") from None
             raise self._engine_died(proc0) from None
+        if deadline is not None:
+            cancel._strata_queue_deadline = None          # admitted: a preempted retry waits for the turn afresh
         done = False
         # #481: how long the engine may stay silent from here.  Until the first line: the request's first prompt
         # chunk at the slowest prompt reading on top of silence_s; a PP line resets it to its own chunk's time.
@@ -4746,6 +4751,94 @@ INKLING_REWRAP_BUDGET = 512
 INKLING_ANSWER_OPENER = "<|message_model|><|content_text|>"     # what opens the model's text turn (finish_prompt's, the empty-reply retry's)
 
 
+class _Preempted(RuntimeError):
+    """A low-priority turn was cancelled because a strata_session (high priority) request arrived while nothing had
+    been sent yet: Service.run restarts the whole turn once the high-priority work is done (see _TurnQueue)."""
+
+#: the error a client gets when response content had already gone out and a high-priority strata_session request
+#: then took the engine turn from it: the cut-short answer must not read as a normal finish (the HTTP routes raise
+#: GpuBusy with this text; a turn that sent nothing runs again instead, see Service.run)
+PREEMPTED_NOTE = ("the generation was preempted by a high-priority strata_session request after the answer had "
+                  "already started; send the request again")
+
+
+class _TurnQueue:
+    """Priority order of the requests waiting for the engine's single turn (the fifo).  A request with a validated
+    strata_session is HIGH and is admitted before queued LOW requests; arrival order is kept inside one priority.
+
+    A high request that arrives while a low request holds the turn cancels that low request through its own cancel
+    Event (Service.run restarts it when nothing was sent yet).  High requests are never cancelled, and the control
+    commands (slot save/restore, VRAM and vision work, status probes) do not pass through here: they take the fifo
+    directly and are never interrupted."""
+
+    HIGH, LOW = 0, 1
+
+    def __init__(self):
+        self.cond = threading.Condition()
+        self.waiting = (collections.deque(), collections.deque())   # ticket numbers per priority, arrival order
+        self.seq = 0
+        self.active = None                                          # (priority, ticket, cancel) holding the turn
+
+    def enter(self, prio, cancel):
+        """Register a waiter and return its ticket; a high arrival cancels a low request that holds the turn."""
+        with self.cond:
+            self.seq += 1
+            ticket = self.seq
+            self.waiting[prio].append(ticket)
+            if prio == self.HIGH and self.active is not None:
+                aprio, _, acancel = self.active
+                if aprio == self.LOW and not acancel.is_set():
+                    acancel._strata_preempt = True
+                    if getattr(acancel, "_strata_cancel_why", None) is None:
+                        acancel._strata_cancel_why = "yielded to a strata_session request"
+                    acancel.set()
+            self.cond.notify_all()
+            return ticket
+
+    def wait_turn(self, prio, ticket, timeout):
+        """True once this waiter may try for the turn: it is the first of the highest priority waiting and no
+        request holds the turn."""
+        end = time.monotonic() + timeout
+        with self.cond:
+            while not self._eligible_locked(prio, ticket):
+                left = end - time.monotonic()
+                if left <= 0:
+                    return False
+                self.cond.wait(left)
+            return True
+
+    def take(self, prio, ticket, cancel):
+        """Claim the turn after the fifo was acquired; False when a higher priority request is waiting.  The ticket
+        leaves `waiting` here: a request holding the turn is no longer waiting for it."""
+        with self.cond:
+            if self.active is not None or (prio == self.LOW and self.waiting[self.HIGH]):
+                return False
+            self.active = (prio, ticket, cancel)
+            try:
+                self.waiting[prio].remove(ticket)
+            except ValueError:
+                pass
+            self.cond.notify_all()
+            return True
+
+    def leave(self, prio, ticket):
+        with self.cond:
+            if self.active is not None and self.active[1] == ticket:
+                self.active = None
+            try:
+                self.waiting[prio].remove(ticket)
+            except ValueError:
+                pass
+            self.cond.notify_all()
+
+    def _eligible_locked(self, prio, ticket):
+        if self.active is not None:
+            return False
+        if prio == self.LOW and self.waiting[self.HIGH]:
+            return False
+        return bool(self.waiting[prio]) and self.waiting[prio][0] == ticket
+
+
 class Service:
     def __init__(self, engine: Engine, tokenizer, template: ChatTemplate, model_name: str = "qwen3.8-flash-next",
                  vision: Vision | None = None, sampling_defaults: dict | None = None,
@@ -4778,6 +4871,7 @@ class Service:
         self.config_effort = None                     # #1641: the config's "reasoning_effort": the level for requests with none
         self.keep_awake = None                        # #1727 (opt-in): serve.keepawake.KeepAwake, the config's "prevent_sleep"
         self.fifo = threading.Lock()
+        self._turn_queue = _TurnQueue()               # high/low admission order of the serial generation waiters
         self._live_note = None                        # the one session file known to be in the engine's live chain
         self.slot_save_path = None                    # --slot-save-path: /slots/0?action=save|restore (off when None)
         self.embeddings = threading.local()           # the current request's image embeddings file (GENI)
@@ -5023,16 +5117,18 @@ class Service:
     def note_client_disconnect(self, cancel: threading.Event, why: str = "the client closed its connection") -> None:
         """Cancel once; count only work that was still queued or active when the client left.  `why` is kept on the
         event: the request's `done:` line says who ended it (#10201: "cancel=True" alone did not tell a client that hung
-        up from a write that failed, and the reporter could not tell which of his requests the client had given up)."""
+        up from a write that failed, and the reporter could not tell which of his requests the client had given up).
+        A cancel that is already set (a preemption, a drain) still takes the client's reason and counts the disconnect
+        once: the client did leave, whatever set the cancel first."""
         with self.status_lock:
             self._live_note = None
-            if not cancel.is_set():
-                request_id = getattr(cancel, "_strata_request_id", None)
-                active = request_id in self.terminal_requests
-                if getattr(cancel, "_strata_cancel_why", None) is None:
-                    cancel._strata_cancel_why = why
-                cancel.set()
-                if active:
+            cancel._strata_client_gone = True          # a preempted turn is never retried for a client that left
+            if getattr(cancel, "_strata_preempt", False) or getattr(cancel, "_strata_cancel_why", None) is None:
+                cancel._strata_cancel_why = why        # the client's reason replaces a preemption's
+            cancel.set()
+            if not getattr(cancel, "_strata_dc_counted", False):
+                cancel._strata_dc_counted = True
+                if getattr(cancel, "_strata_request_id", None) in self.terminal_requests:
                     self.client_disconnect_cancels += 1
 
     @contextlib.contextmanager
@@ -5059,6 +5155,11 @@ class Service:
             yield
         finally:
             self.fifo.release()
+
+    def _release_turn(self, prio: int, ticket: int) -> None:
+        """End of a request's engine turn: its place in the priority order (the next waiter), then the fifo."""
+        self._turn_queue.leave(prio, ticket)
+        self.fifo.release()
 
     @contextlib.contextmanager
     def _note_guard(self, cancel: threading.Event):
@@ -5093,12 +5194,25 @@ class Service:
             return self.admission_reserved
 
     def cancel_owned_requests(self) -> int:
-        """Cancel only requests admitted by this Service, never unrelated GPU work."""
+        """Cancel only requests admitted by this Service, never unrelated GPU work.  The cancels are marked as a drain
+        cancel under the same lock that sets them: a low-priority turn preempted for a strata_session request is never
+        retried for a server that is draining."""
         with self.status_lock:
             active = list(self.active_cancels)
-        for cancel in active:
-            cancel.set()
+            for cancel in active:
+                cancel._strata_drain_cancel = True
+                cancel.set()
         return len(active)
+
+    def close_preempted_request(self, cancel: threading.Event) -> None:
+        """Close the monitoring row of a preempted turn that is not run again: its own _run skipped the end-of-turn
+        accounting (the turn was to run again), so the row is closed here as a cancelled request."""
+        request_id = getattr(cancel, "_strata_request_id", None)
+        if request_id is None:
+            return
+        with self.status_lock:
+            self.terminal_requests.pop(request_id, None)
+            self._terminal_event_locked(request_id, "cancelled", "cancel")
 
     def slot_action(self, slot: str, action: str, filename) -> tuple[int, dict]:
         """llama-server's POST /slots/{id}?action=save|restore {"filename": ...}: the conversation the engine holds,
@@ -6787,12 +6901,17 @@ class Service:
 
     def run(self, ids, thinking, tools, max_new, sampling, cancel, force=None,
             declared_only=False, deferred=False, session=None) -> Iterator[tuple[str, object]]:
-        """The request's events (see _run); with "prevent_sleep" in the config, the PC stays awake while it runs or waits."""
+        """The request's events (see _run); with "prevent_sleep" in the config, the PC stays awake while it runs or waits.
+        A low-priority turn that a strata_session (high priority) request took before anything was sent runs again:
+        the whole turn restarts from the request's own state once the high-priority work is done."""
         ka = self.keep_awake
         if ka is not None:
             ka.acquire()
         gate = self.key_limits
         counted = False
+        retry_deadline = None
+        retry_emb = (getattr(self.embeddings, "path", None), getattr(self.embeddings, "keys", None))
+        request_id = uuid.uuid4().hex[:12]           # one id per run, kept across this run's retries only
         try:
             if gate is not None:
                 # #5004 (the config's "api_keys"): hold this request within the limits of the key it arrived with
@@ -6802,8 +6921,37 @@ class Service:
                 gate.acquire(getattr(cancel, "_strata_key", None), cancel=cancel,
                              deadline=None if self.queue_timeout_s is None else time.monotonic() + self.queue_timeout_s)
                 counted = True
-            yield from self._run(ids, thinking, tools, max_new, sampling, cancel, force, declared_only, deferred,
-                                 session)
+            while True:
+                try:
+                    yield from self._run(ids, thinking, tools, max_new, sampling, cancel, force, declared_only,
+                                         deferred, session, queue_deadline=retry_deadline, request_id=request_id)
+                    return
+                except _Preempted:
+                    # the low-priority turn was cancelled for a high-priority request before anything went out:
+                    # restart the whole turn from the request's own state.  A client that left, or a server that is
+                    # draining (or cancelled this request for a drain), is never retried: that cancel stays set, so
+                    # the request ends as cancelled instead of running again.  A queue deadline still pending (the
+                    # preemption came before the engine admitted the prompt) keeps counting; an admitted turn's
+                    # deadline was cleared by the engine and the retry's wait for the turn has its own.
+                    with self.status_lock:
+                        can_retry = (not getattr(cancel, "_strata_client_gone", False)
+                                     and not getattr(cancel, "_strata_drain_cancel", False)
+                                     and not self.draining)
+                        if can_retry:
+                            retry_deadline = getattr(cancel, "_strata_queue_deadline", None)
+                            cancel.clear()
+                            for name in ("_strata_preempt", "_strata_cancel_why"):
+                                if hasattr(cancel, name):
+                                    delattr(cancel, name)
+                    self.embeddings.path, self.embeddings.keys = retry_emb
+                    if can_retry:
+                        continue
+                    # the client left (or the server is draining): a client cancel is never retried
+                    self.drop_embeddings()
+                    self.close_preempted_request(cancel)
+                    yield "done", {"finish": "cancel", "completion_tokens": 0, "reused": 0, "timings": None,
+                                   "reasoning_tokens": 0, "reasoning_recoveries": 0}
+                    return
         finally:
             if counted:
                 gate.release(getattr(cancel, "_strata_key", None))
@@ -6829,7 +6977,8 @@ class Service:
                     f"loop_passes: engine was started without --loop-adapter (only 1 is valid, got {lp})")
 
     def _run(self, ids, thinking, tools, max_new, sampling, cancel, force=None,
-             declared_only=False, deferred=False, session=None) -> Iterator[tuple[str, object]]:
+             declared_only=False, deferred=False, session=None, queue_deadline=None,
+             request_id=None) -> Iterator[tuple[str, object]]:
         """Yields ("event", Event) as text arrives, then ("done", {"finish": .., "completion_tokens": ..}).
         `force` (forced_call): the opening of the call the reply must make - see prepare()."""
         req_explicit_loop_passes = isinstance(sampling, dict) and sampling.get("loop_passes") is not None
@@ -6906,6 +7055,25 @@ class Service:
                                    and issubclass(self.parser_cls, OutputParser)))
         parser_done, markup_retried = False, None
 
+        emitted = False                                 # response content handed out (a ping, an empty piece: not content)
+        preempted_retry = False                         # a low-priority turn cancelled for a high one and run again
+
+        def emit_event(ev):
+            nonlocal emitted
+            if (ev.text or "") or ev.kind not in ("content", "reasoning", "tool_args"):
+                emitted = True                          # an empty text/reasoning/args piece is not content
+            return "event", ev
+
+        def preempted_retry_now():
+            """Whether this turn runs again after a strata_session request took the turn from it: only when nothing
+            was handed out yet and the client is still waiting (and the server is not draining).  The boundary is
+            this service's own events (`emitted`): an answer an HTTP adapter is still buffering (a non-streamed
+            one) counts as sent, so it gets the retryable error rather than a silent second try."""
+            return (getattr(cancel, "_strata_preempt", False)
+                    and not getattr(cancel, "_strata_client_gone", False)
+                    and not getattr(cancel, "_strata_drain_cancel", False)
+                    and not self.draining and not emitted)
+
         def cut(evs):
             """The events with the answer's text cut at a stop string (OpenAI stop, Anthropic stop_sequences), then
             through the tool-markup hold (a)."""
@@ -6966,9 +7134,10 @@ class Service:
         par = bool(getattr(self.engine, "batch", 0))
         st = {} if par else self.status
         rate = collections.deque(maxlen=32) if par else self.rate
-        request_id = uuid.uuid4().hex[:12]
-        setattr(cancel, "_strata_request_id", request_id)
-        deadline = time.monotonic() + self.queue_timeout_s if self.queue_timeout_s is not None else None
+        request_id = request_id or uuid.uuid4().hex[:12]   # one id per Service.run, kept across its own retries
+        setattr(cancel, "_strata_request_id", request_id)   # the id of this run's monitoring row
+        deadline = queue_deadline if queue_deadline is not None \
+            else time.monotonic() + self.queue_timeout_s if self.queue_timeout_s is not None else None
         if deadline is not None:
             setattr(cancel, "_strata_queue_deadline", deadline)
         def queue_started():
@@ -6986,9 +7155,13 @@ class Service:
         setattr(cancel, "_strata_replica_selected", replica_selected)
         with self.status_lock:
             self.status["queued"] += 1
-            self.terminal_requests[request_id] = {"id": request_id, "state": "queued",
-                                                    "queued_at": time.time(), "admitted_at": None,
-                                                    "prompt_tokens": len(ids)}
+            row = self.terminal_requests.get(request_id)
+            if row is None:
+                self.terminal_requests[request_id] = {"id": request_id, "state": "queued",
+                                                       "queued_at": time.time(), "admitted_at": None,
+                                                       "prompt_tokens": len(ids)}
+            else:
+                row.update(state="queued", admitted_at=None, prompt_tokens=len(ids))   # a preempted turn queued again
             self._terminal_event_locked(request_id, "queued")
         queued_counted = True
         try:
@@ -6997,25 +7170,41 @@ class Service:
             if not par:
                 # #1619: a request waiting for the single turn sends a keep-alive every QUEUE_BEAT_S, so a client with
                 # a stream idle timeout does not abort a healthy queued request (and its retry read the prompt again);
-                # a client that left while queued gives its place up instead of taking the turn only to cancel there
-                got = False
-                while not got:
-                    if cancel.is_set():
-                        raise QueueCancelled("the client disconnected while waiting for the engine")
-                    left = deadline - time.monotonic() if deadline is not None else QUEUE_BEAT_S
-                    if left <= 0:
-                        raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
-                    got = self.fifo.acquire(timeout=min(QUEUE_BEAT_S, left))
-                    if got:
+                # a client that left while queued gives its place up instead of taking the turn only to cancel there.
+                # A validated strata_session request is high priority (_TurnQueue): queued high requests are admitted
+                # before queued low ones, and a high request cancels a low one that already holds the turn.
+                prio = self._turn_queue.HIGH if session is not None else self._turn_queue.LOW
+                ticket = self._turn_queue.enter(prio, cancel)
+                beat = time.monotonic()
+                try:
+                    while True:
                         if cancel.is_set():
-                            self.fifo.release()
                             raise QueueCancelled("the client disconnected while waiting for the engine")
-                        if deadline is not None and time.monotonic() >= deadline:
-                            self.fifo.release()
+                        left = deadline - time.monotonic() if deadline is not None else 0.1
+                        if left <= 0:
                             raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
-                        turn.callback(self.fifo.release)
-                    else:
-                        yield "ping", None
+                        if self._turn_queue.wait_turn(prio, ticket, min(0.1, left)) and not cancel.is_set():
+                            if deadline is not None and time.monotonic() >= deadline:
+                                raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
+                            if self.fifo.acquire(timeout=min(0.1, left)):
+                                if cancel.is_set():
+                                    self.fifo.release()
+                                    raise QueueCancelled("the client disconnected while waiting for the engine")
+                                if deadline is not None and time.monotonic() >= deadline:
+                                    self.fifo.release()
+                                    raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
+                                if self._turn_queue.take(prio, ticket, cancel):
+                                    turn.callback(self._release_turn, prio, ticket)
+                                    break
+                                self.fifo.release()    # a strata_session request is waiting: it goes first
+                        if deadline is not None and time.monotonic() >= deadline:
+                            raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
+                        if time.monotonic() - beat >= QUEUE_BEAT_S:
+                            beat = time.monotonic()
+                            yield "ping", None
+                except BaseException:
+                    self._turn_queue.leave(prio, ticket)
+                    raise
             with turn, self._note_guard(cancel):
                 try:
                     if session is None or not session.get("restore"):
@@ -7136,7 +7325,7 @@ class Service:
                         hold_end = te[0] if len(te) == 1 else None
                     splice_resume = None                # the FIRST pass's reused count, for the splice advisory below
                     for ev in opening:
-                        yield "event", ev
+                        yield emit_event(ev)
                     pass_n = 0      # (the passes of this request sent so far)
                     while True:
                         segment_before = getattr(self.engine, "last", None)
@@ -7180,7 +7369,7 @@ class Service:
                                     first_engine_token_s = round(time.perf_counter() - waiting, 3)
                                     with self.status_lock:
                                         row = self.terminal_requests.get(request_id)
-                                        if row is not None:
+                                        if row is not None and row.get("first_engine_token_s") is None:
                                             row["first_engine_token_s"] = first_engine_token_s
                                             self._terminal_event_locked(request_id, "first_token")
                                 if trace is not None and trace["first_token_s"] is None:
@@ -7214,7 +7403,7 @@ class Service:
                                         reasoning_text += ev.text or ""
                                     if ev.kind in ("content", "tool_start", "tool_call"):
                                         answered = True
-                                    yield "event", ev
+                                    yield emit_event(ev)
                                 if evs:
                                     last_out = time.perf_counter()
                                 elif time.perf_counter() - last_out >= KEEPALIVE_S:
@@ -7346,7 +7535,7 @@ class Service:
                                     evs = cut(parser.feed(detok.push(t)))
                                     self._note(n, evs, st, rate)
                                     for ev in evs:
-                                        yield "event", ev
+                                        yield emit_event(ev)
                                 prompt = prompt + seg + extra
                                 finish = "length"
                                 continue
@@ -7368,7 +7557,7 @@ class Service:
                                     evs = cut(parser.feed(detok.push(t)))
                                     self._note(n, evs, st, rate)
                                     for ev in evs:
-                                        yield "event", ev
+                                        yield emit_event(ev)
                                 prompt = prompt + seg + extra
                                 finish = "length"
                                 continue
@@ -7387,7 +7576,7 @@ class Service:
                             # end would: a call that is whole there goes out as one; when the reply ends in tool-call
                             # markup that is no call (held back, not sent), it is written again once
                             for ev in cut(parser.finish("stop")):
-                                yield "event", ev
+                                yield emit_event(ev)
                             parser_done = True
                             dead = dead_markup_tail(hold.text) if hold.held and not hold.calls else None
                             if dead is not None:
@@ -7431,7 +7620,7 @@ class Service:
                                     detok, tail, parser_done, force, budget = Detokenizer(self.tok), "", False, None, None
                                     if forced_text:     # a forced call (tool_choice): its opening again, read as
                                         for ev in cut(parser.feed(forced_text)):     # if the model had written it
-                                            yield "event", ev
+                                            yield emit_event(ev)
                                     finish = "length"
                                     continue
                             break
@@ -7476,12 +7665,13 @@ class Service:
                             evs = cut(parser.feed(detok.push(t)))
                             self._note(n, evs, st, rate)
                             for ev in evs:
-                                yield "event", ev
+                                yield emit_event(ev)
                         if stops is not None and stops.hit is not None:
                             finish = "stop"
                             break
                         prompt = prompt + seg + extra
                     if cancel.is_set():
+                        preempted_retry = preempted_retry_now()
                         finish = "cancel"
                     elif looped:
                         print(f"[strata] the thinking repeated the same passages (coverage={repeat_coverage:.3f}) at "
@@ -7499,6 +7689,8 @@ class Service:
                     if not segments and n == 0:
                         admission_rejected = True
                         finish = "error"
+                    if preempted_retry_now():
+                        preempted_retry = True
                     raise
                 except GeneratorExit:                   # the client disconnected mid-stream
                     finish = "disconnect"
@@ -7507,7 +7699,7 @@ class Service:
                     # #266: settle this request's status, history and totals while still holding the fifo: once
                     # it is released the next request sets its own status, which this must not record or clear
                     with self.status_lock:
-                        if st.get("busy") and not timed_out:
+                        if st.get("busy") and not timed_out and not preempted_retry:
                             last = request_stats(segments)          # only this request's own DONEs count
                             started = st.get("started", time.time())
                             cvec = (getattr(self.engine, "info", {}) or {}).get("cvec", 0)
@@ -7661,6 +7853,11 @@ class Service:
                                     session_out["save_error"] = {"kind": "io",
                                                                  "reason": "the session saved, but its token "
                                                                            "sidecar could not be written: " + str(e)}
+            if preempted_retry:
+                raise _Preempted()
+        except _Preempted:
+            finish = "cancel"
+            raise
         except QueueCancelled:
             finish = "cancel"
             yield "done", {"finish": "cancel", "completion_tokens": 0, "reused": 0, "timings": None,
@@ -7672,25 +7869,29 @@ class Service:
                 self.queue_timeouts += 1
             raise
         except Exception:
+            if preempted_retry:
+                finish = "cancel"
+                raise _Preempted() from None
             finish = "error"
             raise
         finally:
             with self.status_lock:
                 if queued_counted:
                     self.status["queued"] -= 1
-                self.terminal_requests.pop(request_id, None)
-                event = {"stop": "finished", "length": "finished", "cancel": "cancelled",
-                         "disconnect": "disconnected", "timeout": "timeout", "error": "error"}.get(finish, "error")
-                self._terminal_event_locked(request_id, event, finish)
-            if emb:
+                if not preempted_retry:              # a turn that runs again keeps its row and its request id
+                    self.terminal_requests.pop(request_id, None)
+                    event = {"stop": "finished", "length": "finished", "cancel": "cancelled",
+                             "disconnect": "disconnected", "timeout": "timeout", "error": "error"}.get(finish, "error")
+                    self._terminal_event_locked(request_id, event, finish)
+            if emb and not preempted_retry:
                 Path(emb).unlink(missing_ok=True)
         if not parser_done:
             for ev in cut(parser.finish(finish)):
                 answered = answered or ev.kind in ("content", "tool_start", "tool_call") and bool((ev.text or "").strip() or ev.kind != "content")
-                yield "event", ev
+                yield emit_event(ev)
         for ev in hold.release():                   # no retry (or its reply): the held text goes out as it is
             answered = answered or ev.kind in ("content", "tool_start", "tool_call") and bool((ev.text or "").strip() or ev.kind != "content")
-            yield "event", ev
+            yield emit_event(ev)
         hold.armed = False
         if (self.inkling and not answered and finish in ("stop", "length") and max_new and max_new > INKLING_ROOM_MIN_CAP
                 and not cancel.is_set()):
@@ -7698,7 +7899,7 @@ class Service:
             # nothing to say even after the retry above).  Say so in the answer; finish_reason stays as it is.
             note = (NO_ANSWER_LENGTH if finish == "length" else NO_ANSWER_STOP)
             print(f"[strata] no answer could be produced ({finish}, {n} tokens, {thinking_n} of them thinking): the reply says so", flush=True)
-            yield "event", Event("content", note)
+            yield emit_event(Event("content", note))
         if parser.rescued or parser.refused:
             self.totals["tool_calls_from_reasoning"] = self.totals.get("tool_calls_from_reasoning", 0) + parser.rescued
             print(f"[strata] tool calls inside the thinking: {parser.rescued} read as calls, {parser.refused} kept as "
@@ -7734,7 +7935,7 @@ class Service:
         if stops is not None and stops.hit is None and stops.held:
             # the held tail was not a stop string after all
             for ev in hold.push([Event("content", stops.flush())]):
-                yield "event", ev
+                yield emit_event(ev)
         if image_prompt_tokens > len(ids):
             prompt_total = image_prompt_tokens
         else:
@@ -7771,6 +7972,13 @@ class Service:
                 # hears that the call was cut (chars 0: it is not in the text); the server's own retry (finish "stop", no call started)
                 # never ran for it, and a cut by max tokens would only meet the same cap again.
                 done["unread_tool_markup"] = {"reason": "cut_off", "chars": 0}
+        if (finish == "cancel" and getattr(cancel, "_strata_preempt", False)
+                and not getattr(cancel, "_strata_client_gone", False)
+                and not getattr(cancel, "_strata_drain_cancel", False) and not self.draining):
+            # cut short by a high-priority strata_session request after content went out (nothing-sent turns ran
+            # again): the HTTP routes answer it as a retryable error, never as a normal finish.  A turn that had
+            # already finished (finish "stop") and only met the high request afterwards keeps its whole answer.
+            done["preempted"] = True
         yield "done", done
 
 
@@ -7994,6 +8202,10 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
                 calls += 1
         else:
             answered_done = True
+            if x.get("preempted"):
+                # a high-priority strata_session request took the turn after content was sent: not a finish_reason
+                # a client may read as the end of the answer (see _chat_failed's contract)
+                raise GpuBusy(PREEMPTED_NOTE)
             # a streamed call without its final tool_call is one the output ended inside: not "tool_calls" (#211)
             yield from first()                     # an empty answer still opens with the role
             whole = calls and streamed.keys() <= finished
@@ -8136,6 +8348,8 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
                 yield "content_block_delta", {"type": "content_block_delta", "index": index, "delta": {
                     "type": "input_json_delta", "partial_json": json.dumps(ev.call.arguments, ensure_ascii=False)}}
         else:
+            if x.get("preempted"):
+                raise GpuBusy(PREEMPTED_NOTE)       # a cut-short answer is no end_turn: the stream gets an error event
             if open_kind is not None:
                 yield close()
             stop = "stop_sequence" if x.get("stop_sequence") is not None else \
@@ -8361,7 +8575,11 @@ def make_handler(svc: Service):
             sock = self.connection
 
             def watch():
-                while not done.wait(0.5) and not cancel.is_set():
+                while not done.wait(0.5):
+                    with svc.status_lock:               # the scheduler clears a preemption's cancel under this lock
+                        ended = cancel.is_set() and not getattr(cancel, "_strata_preempt", False)
+                    if ended:
+                        return
                     try:
                         readable, _, _ = select.select([sock], [], [], 0)
                         gone = bool(readable) and sock.recv(1, socket.MSG_PEEK) == b""
@@ -9604,6 +9822,10 @@ def make_handler(svc: Service):
                             yield None
                     elif kind == "done":
                         done = x
+                if done is not None and done.get("preempted"):
+                    # a high-priority strata_session request took the turn after content was sent: 503 as JSON, or
+                    # response.failed on a stream (an empty close would read as the client's own disconnect)
+                    raise GpuBusy(PREEMPTED_NOTE)
                 if done is not None and done["finish"] != "cancel" and not cancel.is_set():
                     yield from asm.finish(done, check)
                 elif cancel.is_set() or (done or {}).get("finish") == "cancel":
@@ -9622,6 +9844,10 @@ def make_handler(svc: Service):
                 except QueueWaitExpired as e:
                     return self._json(429, responses_error_body(str(e), "server_error",
                                                                 code="queue_wait_timeout"), retry_after=1)
+                except GpuBusy as e:                         # preempted after content was sent: a retryable 503, as chat
+                    ra = getattr(e, "retry_after", None)
+                    return self._json(503, responses_error_body(str(e), "server_error", code="server_error"),
+                                      headers={"Retry-After": int(ra)} if ra else None)
                 except ServerStopping as e:                  # as a request refused while draining
                     return self._json(503, responses_error_body(str(e), "server_error", code="server_draining"),
                                       retry_after=1)
